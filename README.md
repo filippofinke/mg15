@@ -23,6 +23,17 @@ MacBook Pro M5 Pro, 48 GB. Same weights and same requests for every engine.
 | MLX (oMLX 0.8.7) | 475–525 | 5.9 s | 24–51 |
 | llama.cpp 1.2.0 | 319–360 | 8.2 s | 20–39 |
 
+Images and video, time to first token:
+
+| | image 448×448 | image 1024×768 | image 4032×3024 | 30 s video |
+|---|---|---|---|---|
+| **mg15** | **0.6 s** | **2.1 s** | **11.7–13.0 s** | **18.7–20.5 s** |
+| Meta `muse-inference` 0.1.0rc7 | 0.9 s | 3.1 s | 3.2 s, shrunk to ¼ | 60–61 s |
+| MLX (oMLX 0.8.7) | 1.2–1.3 s | 3.1–3.8 s | 13.8–16.0 s | no video |
+| llama.cpp 1.2.0 | no images | | | |
+
+Shrunk the same way (`--image-tokens 1024`), mg15 reads the large image in 2.3–2.5 s.
+
 <details>
 <summary>Run it yourself</summary>
 
@@ -54,6 +65,13 @@ mkdir -p omlx-data && cat > omlx-data/model_settings.json <<JSON
 JSON
 omlx serve --model-dir mlx --base-path omlx-data --port 8014 --headless
 python3 tools/bench.py 8014 Muse-Glimmer-1.5-30B-INT4-MLX
+
+# images and video, against the same servers
+# (Meta's first needs: muse-inference pull glimmer_1_5 --variant metal-int4-text-vision)
+ffmpeg -f lavfi -i testsrc2=duration=30:size=1280x720:rate=30 -pix_fmt yuv420p clip.mp4
+python3 tools/bench_vision.py 8012 clip.mp4
+python3 tools/bench_vision.py 8011 clip.mp4
+python3 tools/bench_vision.py 8014 Muse-Glimmer-1.5-30B-INT4-MLX clip.mp4
 ```
 
 </details>
