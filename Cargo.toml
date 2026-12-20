@@ -1,0 +1,29 @@
+[package]
+name = "mg15"
+version = "0.1.0"
+edition = "2024"
+description = "Dependency-free Rust + Metal inference engine for Muse Glimmer 1.5 30B on Apple silicon"
+license = "MIT"
+repository = "https://github.com/filippofinke/mg15"
+readme = "README.md"
+keywords = ["llm", "inference", "metal", "apple-silicon", "muse-glimmer"]
+categories = ["command-line-utilities"]
+exclude = [".github", "release-please-config.json", ".release-please-manifest.json"]
+
+[dependencies]
+
+[lints.clippy]
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+inherent_to_string = "allow"
+chunks_exact_to_as_chunks = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+
+[profile.dev]
+opt-level = 2
