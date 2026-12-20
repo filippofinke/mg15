@@ -1,0 +1,5 @@
+/target
+/models/*/
+*.glim
+.DS_Store
+*.part

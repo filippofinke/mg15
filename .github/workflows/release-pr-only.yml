@@ -1,0 +1,24 @@
+name: Release PR only
+
+on:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  gate:
+    name: Release PR only
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check that release-please opened this pull request
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          if [ "$AUTHOR" = "github-actions[bot]" ] && [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ] && [ "${HEAD_REF#release-please--}" != "$HEAD_REF" ]; then
+            echo "Release pull request."
+          else
+            echo "::error::Only release pull requests opened by release-please are merged into main."
+            exit 1
+          fi

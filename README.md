@@ -1,0 +1,76 @@
+# mg15
+
+mg15 runs **Muse Glimmer 1.5 30B** on Apple silicon Macs, faster than Meta's own engine, MLX and
+llama.cpp.
+
+No dependencies.
+
+To try it:
+
+```sh
+cargo install mg15
+mg15 chat
+```
+
+## Benchmarks
+
+MacBook Pro M5 Pro, 48 GB. Same weights and same requests for every engine.
+
+| | prompt (tok/s) | first token, 3,100-token prompt | generation (tok/s) |
+|---|---|---|---|
+| **mg15** | **811–844** | **3.6 s** | **29–63** |
+| Meta `muse-inference` 0.1.0rc7 | 607–686 | 4.4 s | 22–45 |
+| MLX (oMLX 0.8.7) | 475–525 | 5.9 s | 24–51 |
+| llama.cpp 1.2.0 | 319–360 | 8.2 s | 20–39 |
+
+<details>
+<summary>Run it yourself</summary>
+
+```sh
+# mg15, on Meta's unmodified weights
+mg15 serve --original --port 8012
+python3 tools/bench.py 8012
+
+# Meta muse-inference
+uv pip install muse-inference==0.1.0rc7
+muse-inference pull glimmer_1_5
+muse-inference serve --port 8011
+python3 tools/bench.py 8011
+
+# llama.cpp (brew install llama.cpp), both files from meta-models/Muse-Glimmer-1.5-30B-GGUF
+llama-server -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --model-draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --spec-type draft-dflash --spec-draft-n-max 7 -ngld 999 -ngl 999 -fa on \
+  -c 32768 -np 1 --port 8013
+python3 tools/bench.py 8013
+
+# MLX: oMLX 0.8.7 with Avifenesh/Muse-Glimmer-1.5-30B-INT4-MLX and
+# Avifenesh/Muse-Glimmer-1.5-30B-INT4-assistant-MLX downloaded into ./mlx
+mkdir -p omlx-data && cat > omlx-data/model_settings.json <<JSON
+{"version": 4, "models": {
+  "Muse-Glimmer-1.5-30B-INT4-MLX": {"dflash_enabled": true, "dflash_draft_quant_enabled": false,
+    "dflash_draft_model": "$PWD/mlx/Muse-Glimmer-1.5-30B-INT4-assistant-MLX"},
+  "Muse-Glimmer-1.5-30B-INT4-assistant-MLX": {"is_hidden": true}}}
+JSON
+omlx serve --model-dir mlx --base-path omlx-data --port 8014 --headless
+python3 tools/bench.py 8014 Muse-Glimmer-1.5-30B-INT4-MLX
+```
+
+</details>
+
+## Use it
+
+```sh
+mg15 chat              # interactive chat
+mg15 run "Explain how a glacier forms."
+mg15 serve             # OpenAI-compatible server on http://127.0.0.1:8080/v1
+```
+
+The first run asks which weights you want and downloads them.
+
+### Dev mode
+
+```sh
+git clone https://github.com/filippofinke/mg15 && cd mg15
+cargo run --release -- chat
+```
