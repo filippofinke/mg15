@@ -1007,7 +1007,9 @@ impl Engine {
                 }))
             }
             Kind::Video => {
-                let (frames, times) = crate::media::decode_video(src)?;
+                let room = self.max_ctx * 3 / 4 / (vision::FRAME_MAX_TOKENS + 8);
+                let most = (room.max(1) * 2).min(vision::VIDEO_MAX_FRAMES);
+                let (frames, times) = crate::media::decode_video(src, most)?;
                 let (emb, per_group) = eye.video(&frames);
                 let stamps: Vec<Vec<u32>> = times
                     .iter()

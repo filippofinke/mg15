@@ -36,7 +36,7 @@ OPTIONS
   -s, --system <text>         system prompt
   -i, --image <file|URL>      attach an image to the prompt (repeatable; png, jpeg, heic, webp, ...)
   -v, --video <file|URL>      attach a video to the prompt (repeatable; mp4, mov, m4v), read at
-                              2 frames per second, at most 96 frames
+                              2 frames per second, fewer when it is too long for the context
       --image-tokens <n>      most tokens one image may take (default 4096, the model's own limit;
                               smaller is faster and reads less fine detail)
   -n, --max-tokens <n>        max new tokens per answer (default 2048)

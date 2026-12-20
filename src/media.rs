@@ -1,6 +1,6 @@
 use crate::json::Json;
 use crate::metal::{AutoreleasePool, Id, class, from_nsstring, nsstring};
-use crate::vision::{Pixels, VIDEO_FPS, VIDEO_MAX_FRAMES};
+use crate::vision::{Pixels, VIDEO_FPS};
 use std::ffi::c_void;
 use std::ptr;
 
@@ -347,17 +347,17 @@ pub fn decode_image(data: &[u8]) -> Result<Pixels, String> {
     px
 }
 
-pub fn decode_video(src: &Source) -> Result<(Vec<Pixels>, Vec<f64>), String> {
+pub fn decode_video(src: &Source, max_frames: usize) -> Result<(Vec<Pixels>, Vec<f64>), String> {
     let _pool = AutoreleasePool::new();
     let ext = if src.ext.is_empty() { "mp4" } else { &src.ext };
     let path = std::env::temp_dir().join(format!("mg15-{:016x}.{ext}", src.key()));
     std::fs::write(&path, &src.data).map_err(|e| format!("{}: {e}", path.display()))?;
-    let res = video_frames(&path.to_string_lossy());
+    let res = video_frames(&path.to_string_lossy(), max_frames);
     std::fs::remove_file(&path).ok();
     res
 }
 
-fn video_frames(path: &str) -> Result<(Vec<Pixels>, Vec<f64>), String> {
+fn video_frames(path: &str, max_frames: usize) -> Result<(Vec<Pixels>, Vec<f64>), String> {
     let url: Id = msg!(Id; class("NSURL"), s!("fileURLWithPath:"), nsstring(path) => Id);
     let asset: Id = msg!(Id; class("AVURLAsset"), s!("URLAssetWithURL:options:"), url => Id, ptr::null_mut::<c_void>() => Id);
     let video_type = unsafe { AVMediaTypeVideo };
@@ -379,7 +379,7 @@ fn video_frames(path: &str) -> Result<(Vec<Pixels>, Vec<f64>), String> {
     }
     let total = ((duration * fps).round() as usize).max(1);
     let mut n = ((total as f64 * VIDEO_FPS / fps) as usize)
-        .min(VIDEO_MAX_FRAMES)
+        .min(max_frames)
         .min(total);
     n = (n / 2 * 2).max(2).min(total);
     let generator: Id =
