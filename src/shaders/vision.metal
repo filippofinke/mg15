@@ -138,23 +138,31 @@ kernel void vrope(device const float* QKV [[buffer(0)]], device const float* cs 
     Vt[vo + (ulong)(j + 48) * a.N + t] = half(q[3072 + j + 48]);
 }
 
-struct VSoftArgs { uint Nk; uint Nk8; uint sz; };
+struct VSoftArgs { uint Nk; uint Nk8; uint sz; uint tile; };
 
 kernel void vsoftmax(device const float* S [[buffer(0)]], device half* P [[buffer(1)]],
                      device float* inv [[buffer(2)]], constant VSoftArgs& a [[buffer(3)]],
+                     device const float* top [[buffer(4)]],
                      uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                      uint3 tpg [[threads_per_threadgroup]]) {
     threadgroup float sh[32];
+    threadgroup float fac[128];
     const uint nt = tpg.x;
     ulong row = ((ulong)tg.y * a.sz + tg.x) * a.Nk8;
     device const float* s = S + row;
     device half* p = P + row;
+    device const half* s16 = (device const half*)S + row;
+    const uint tiles = a.tile ? (a.Nk + a.tile - 1) / a.tile : 0;
+    device const float* off = top + ((ulong)tg.y * a.sz + tg.x) * tiles;
     float m = -3.0e38f;
-    for (uint k = tid; k < a.Nk; k += nt) m = max(m, s[k]);
+    if (a.tile) { for (uint k = tid; k < tiles; k += nt) m = max(m, off[k]); }
+    else { for (uint k = tid; k < a.Nk; k += nt) m = max(m, s[k]); }
     m = vmaxr(m, sh, tid, nt);
+    if (tid < tiles) fac[tid] = ldexp(1.0f, int(max(off[tid] - m, -100.0f)));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float sum = 0;
     for (uint k = tid; k < a.Nk; k += nt) {
-        half e = half(exp(s[k] - m));
+        half e = a.tile ? half(float(s16[k]) * fac[k / a.tile]) : half(exp(s[k] - m));
         p[k] = e;
         sum += float(e);
     }

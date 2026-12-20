@@ -65,6 +65,7 @@ const E_HALF: u32 = 2;
 const E_ADD: u32 = 4;
 const E_TSCALE: u32 = 8;
 const E_BIAS: u32 = 16;
+const E_TOP: u32 = 32;
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
@@ -165,6 +166,7 @@ struct Mm<'a> {
     y: (&'a Buffer, usize),
     bias: Option<(&'a Buffer, usize)>,
     tscale: Option<&'a Buffer>,
+    top: Option<&'a Buffer>,
     r: usize,
     k: usize,
     t: usize,
@@ -196,6 +198,7 @@ impl<'a> Mm<'a> {
             y,
             bias: None,
             tscale: None,
+            top: None,
             r,
             k,
             t,
@@ -413,7 +416,16 @@ impl Vision {
         e.set_pipeline(p);
         e.set_buffer(0, m.w.0, m.w.1 * 2);
         e.set_buffer(1, m.x.0, m.x.1 * 2);
-        e.set_buffer(2, m.y.0, m.y.1 * if m.epi & E_HALF != 0 { 2 } else { 4 });
+        e.set_buffer(
+            2,
+            m.y.0,
+            m.y.1
+                * if m.epi & E_HALF != 0 || m.top.is_some() {
+                    2
+                } else {
+                    4
+                },
+        );
         let mut epi = m.epi;
         match m.bias {
             Some((b, off)) => {
@@ -428,6 +440,10 @@ impl Vision {
                 epi |= E_TSCALE;
             }
             None => e.set_buffer(4, &self.zero, 0),
+        }
+        if let Some(b) = m.top {
+            e.set_buffer(4, b, 0);
+            epi |= E_TOP | E_HALF;
         }
         e.set_bytes(
             5,
@@ -545,9 +561,18 @@ impl Vision {
         let k = dev.buffer((HEADS * n + 160) * HD * 2);
         let vt = dev.buffer((HEADS * HD * n + 64) * 2);
         let ao = dev.buffer((n + 32) * H * 2);
-        let sc = dev.buffer(HEADS * pairs * 4);
+        let packed = !self.fast.is_empty() && !self.plain.get();
+        let sc = dev.buffer(if packed { 64 } else { HEADS * pairs * 4 });
         let pr = dev.buffer((HEADS * pairs + 32 * widest) * 2);
         let rs = dev.buffer(HEADS * (n + 32) * 4);
+        let tops = dev.buffer(
+            win.iter()
+                .chain(&full)
+                .map(|&(a, b)| HEADS * cap(b - a) * (b - a).div_ceil(32) * 4)
+                .max()
+                .unwrap()
+                + 64,
+        );
         let chunk = n.min(MLP_CHUNK);
         let hb = dev.buffer((chunk + 32) * MLP * 2);
 
@@ -588,19 +613,34 @@ impl Vision {
                     let mut q0 = 0;
                     while q0 < nk {
                         let tq = rows.min(nk - q0);
+                        let scores = if packed { &pr } else { &sc };
                         let mut g =
-                            Mm::new((&k, a * HD), (&q, (a + q0) * HD), (&sc, 0), nk, HD, tq);
+                            Mm::new((&k, a * HD), (&q, (a + q0) * HD), (scores, 0), nk, HD, tq);
                         g.ldy = nk8;
                         g.z = HEADS;
                         g.wz = n * HD;
                         g.xz = n * HD;
                         g.yz = rows * nk8;
+                        let tile = if nk < 128 { 32 } else { 128 };
+                        if packed {
+                            g.top = Some(&tops);
+                            g.sz = rows;
+                        }
                         self.mm(e, g);
                         e.set_pipeline(&self.softmax);
-                        e.set_buffer(0, &sc, 0);
+                        e.set_buffer(0, scores, 0);
                         e.set_buffer(1, &pr, 0);
                         e.set_buffer(2, &rs, 0);
-                        e.set_bytes(3, &[nk as u32, nk8 as u32, rows as u32]);
+                        e.set_buffer(4, &tops, 0);
+                        e.set_bytes(
+                            3,
+                            &[
+                                nk as u32,
+                                nk8 as u32,
+                                rows as u32,
+                                if packed { tile } else { 0 } as u32,
+                            ],
+                        );
                         e.dispatch(size3(tq, HEADS, 1), size3(128, 1, 1));
                         let mut g = Mm::new((&vt, a), (&pr, 0), (&ao, (a + q0) * H), HD, nk8, tq);
                         g.ldw = n;

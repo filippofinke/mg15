@@ -42,13 +42,16 @@ struct VGemmArgs {
     float acc_scale; float out_scale;
 };
 
-constant constexpr uint V_GELU = 1, V_HALF = 2, V_ADD = 4, V_TSCALE = 8, V_BIAS = 16;
+constant constexpr uint V_GELU = 1, V_HALF = 2, V_ADD = 4, V_TSCALE = 8, V_BIAS = 16, V_TOP = 32;
+
+inline int vkey(float v) { int b = as_type<int>(v); return b >= 0 ? b : b ^ 0x7fffffff; }
+inline float vunkey(int k) { return as_type<float>(k >= 0 ? k : k ^ 0x7fffffff); }
 
 template <int NT, int MT, int SG, int PER>
 kernel void vgemm_m(device const half* W [[buffer(0)]], device const half* X [[buffer(1)]],
                     device float* Y [[buffer(2)]], device const float* bias [[buffer(3)]],
-                    device const float* tscale [[buffer(4)]], constant VGemmArgs& a [[buffer(5)]],
-                    uint3 tg [[threadgroup_position_in_grid]]) {
+                    device float* tscale [[buffer(4)]], constant VGemmArgs& a [[buffer(5)]],
+                    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     static_assert(PER * SG * 32 >= NT * MT, "result capacity below the tile size");
     constexpr int NTH = SG * 32;
     const uint t0 = tg.x * NT, r0 = tg.y * MT;
@@ -61,6 +64,35 @@ kernel void vgemm_m(device const half* W [[buffer(0)]], device const half* X [[b
         array<int32_t, 2>{1, int(a.ldw)});
     float st[PER];
     __tensorops_impl_matmul2d_op_run_cooperative_dv_f16_dv_f16_f32(desc, (thread void*)&lt, 2, (thread void*)&rt, 2, st, NTH);
+    if (a.epi & V_TOP) {
+        threadgroup atomic_int top[NT];
+        if (tid < NT) atomic_store_explicit(&top[tid], -2147483647 - 1, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < PER; i++) {
+            if (!__tensorops_impl_matmul2d_op_cooperative_tensor_is_valid_element(2, desc, st, i, DT_F16, DT_F16, DT_F32, NTH)) continue;
+            ushort c[2];
+            __tensorops_impl_matmul2d_op_cooperative_tensor_get_coordinate(2, desc, st, i, c, DT_U16, NTH, DT_F16, DT_F16, DT_F32);
+            if (t0 + c[1] >= a.T || r0 + c[0] >= a.R) continue;
+            float v = *(thread float*)__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(2, desc, st, i, DT_F16, DT_F16, DT_F32);
+            atomic_fetch_max_explicit(&top[c[1]], vkey(v), memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < PER; i++) {
+            if (!__tensorops_impl_matmul2d_op_cooperative_tensor_is_valid_element(2, desc, st, i, DT_F16, DT_F16, DT_F32, NTH)) continue;
+            ushort c[2];
+            __tensorops_impl_matmul2d_op_cooperative_tensor_get_coordinate(2, desc, st, i, c, DT_U16, NTH, DT_F16, DT_F16, DT_F32);
+            const uint rr = r0 + c[0], tt = t0 + c[1];
+            if (tt >= a.T || rr >= a.R) continue;
+            float v = *(thread float*)__tensorops_impl_matmul2d_op_cooperative_tensor_get_element_pointer(2, desc, st, i, DT_F16, DT_F16, DT_F32);
+            float step = ceil(vunkey(atomic_load_explicit(&top[c[1]], memory_order_relaxed)) * 1.44269504f);
+            ((device half*)Y)[(ulong)tg.z * a.yz + (ulong)tt * a.ldy + rr] = half(exp(min(v - step * 0.693147181f, 0.0f)));
+        }
+        if (tid < NT && t0 + tid < a.T)
+            tscale[((ulong)tg.z * a.sz + t0 + tid) * ((a.R + MT - 1) / MT) + tg.y] = ceil(vunkey(atomic_load_explicit(&top[tid], memory_order_relaxed)) * 1.44269504f);
+        return;
+    }
     #pragma clang loop unroll(full)
     for (int i = 0; i < PER; i++) {
         if (!__tensorops_impl_matmul2d_op_cooperative_tensor_is_valid_element(2, desc, st, i, DT_F16, DT_F16, DT_F32, NTH)) continue;
@@ -89,8 +121,8 @@ kernel void vgemm_m_cap(device uint* out [[buffer(0)]], uint tid [[thread_index_
 
 #define VGEMM_M_INST(NT, MT, SG, PER) \
 template [[host_name("vgemm_m_t" #NT "_r" #MT "_s" #SG)]] kernel void vgemm_m<NT, MT, SG, PER>( \
-    device const half*, device const half*, device float*, device const float*, device const float*, \
-    constant VGemmArgs&, uint3); \
+    device const half*, device const half*, device float*, device const float*, device float*, \
+    constant VGemmArgs&, uint3, uint); \
 template [[host_name("vgemm_m_cap_t" #NT "_r" #MT "_s" #SG)]] kernel void vgemm_m_cap<NT, MT, SG>(device uint*, uint);
 VGEMM_M_INST(16, 32, 4, 8)
 VGEMM_M_INST(32, 32, 4, 8)
