@@ -1,6 +1,6 @@
 [package]
 name = "mg15"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Dependency-free Rust + Metal inference engine for Muse Glimmer 1.5 30B on Apple silicon"
 license = "MIT"
