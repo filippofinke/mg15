@@ -27,10 +27,10 @@ Images and video, time to first token:
 
 | | image 448×448 | image 1024×768 | image 4032×3024 | 30 s video |
 |---|---|---|---|---|
-| **mg15** | **0.6 s** | **2.1 s** | **11.7–13.0 s** | **18.7–20.5 s** |
+| **mg15** | **0.6 s** | **2.1–2.3 s** | **11.7–13.0 s** | **18.4–20.5 s** |
 | Meta `muse-inference` 0.1.0rc7 | 0.9 s | 3.1 s | 3.2 s, shrunk to ¼ | 60–61 s |
 | MLX (oMLX 0.8.7) | 1.2–1.3 s | 3.1–3.8 s | 13.8–16.0 s | no video |
-| llama.cpp 1.2.0 | no images | | | |
+| llama.cpp b13550 | 1.3 s | 4.3–4.4 s | 22.4–22.6 s | 67–68 s |
 
 Shrunk the same way (`--image-tokens 1024`), mg15 reads the large image in 2.3–2.5 s.
 
@@ -72,6 +72,9 @@ ffmpeg -f lavfi -i testsrc2=duration=30:size=1280x720:rate=30 -pix_fmt yuv420p c
 python3 tools/bench_vision.py 8012 clip.mp4
 python3 tools/bench_vision.py 8011 clip.mp4
 python3 tools/bench_vision.py 8014 Muse-Glimmer-1.5-30B-INT4-MLX clip.mp4
+# llama.cpp: build b13550 or newer, started with
+# --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf --image-max-tokens 4096
+python3 tools/bench_vision.py 8013 clip.mp4
 ```
 
 </details>
