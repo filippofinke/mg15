@@ -881,8 +881,12 @@ fn chat_request(ctx: &mut Ctx, body: &Json, s: &mut TcpStream) -> Result<String,
         json_schema(body.get("response_format")),
     )
     .map_err(bad)?;
-    dump("chat", body, &prompt);
-    let lim = ctx.limits(body, ctx.tok.encode(&prompt, false, true))?;
+    dump("chat", body, &prompt.text);
+    let ids = ctx
+        .eng
+        .prompt_tokens(&ctx.tok, &prompt, false)
+        .map_err(bad)?;
+    let lim = ctx.limits(body, ids)?;
     let stream = body
         .get("stream")
         .and_then(|b| b.as_bool())
@@ -1018,9 +1022,6 @@ fn item_text(v: Option<&Json>) -> String {
                         .and_then(|t| t.as_str())
                         .unwrap_or("")
                         .to_string(),
-                    "input_image" | "image_url" | "image" => {
-                        "[image omitted: this model reads text only]".to_string()
-                    }
                     "refusal" => p
                         .get("refusal")
                         .and_then(|t| t.as_str())
@@ -1032,6 +1033,29 @@ fn item_text(v: Option<&Json>) -> String {
             .collect(),
         Some(Json::Null) | None => String::new(),
         Some(other) => other.to_string(),
+    }
+}
+
+fn item_content(v: Option<&Json>) -> Json {
+    match v {
+        Some(Json::Arr(parts)) if parts.iter().any(|p| crate::media::part_kind(p).is_some()) => {
+            Json::Arr(
+                parts
+                    .iter()
+                    .map(|p| {
+                        if crate::media::part_kind(p).is_some() {
+                            p.clone()
+                        } else {
+                            obj(vec![
+                                ("type", text("text")),
+                                ("text", text(&item_text(Some(&Json::Arr(vec![p.clone()]))))),
+                            ])
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        other => text(&item_text(other)),
     }
 }
 
@@ -1093,16 +1117,18 @@ fn responses_messages(body: &Json) -> Result<Vec<Json>, Fail> {
         match kind {
             "message" => {
                 let role = it.get("role").and_then(|r| r.as_str()).unwrap_or("user");
-                let t = item_text(it.get("content"));
                 if role == "assistant" {
                     if !cur.calls.is_empty() || !cur.content.is_empty() {
                         cur.flush(&mut out);
                     }
-                    cur.content = t;
+                    cur.content = item_text(it.get("content"));
                     cur.used = true;
                 } else {
                     cur.flush(&mut out);
-                    out.push(obj(vec![("role", text(role)), ("content", text(&t))]));
+                    out.push(obj(vec![
+                        ("role", text(role)),
+                        ("content", item_content(it.get("content"))),
+                    ]));
                 }
             }
             "reasoning" => {
@@ -1154,7 +1180,7 @@ fn responses_messages(body: &Json) -> Result<Vec<Json>, Fail> {
                 out.push(obj(vec![
                     ("role", text("tool")),
                     ("tool_call_id", call_id()),
-                    ("content", text(&item_text(it.get("output")))),
+                    ("content", item_content(it.get("output"))),
                 ]));
             }
             _ => {}
@@ -1508,12 +1534,16 @@ fn responses_request(ctx: &mut Ctx, body: &Json, s: &mut TcpStream) -> Result<St
         schema,
     )
     .map_err(bad)?;
-    dump("responses", body, &prompt);
+    dump("responses", body, &prompt.text);
     let mut limit_body = vec![];
     if let Some(m) = body.get("max_output_tokens") {
         limit_body.push(("max_tokens", m.clone()));
     }
-    let lim = ctx.limits(&obj(limit_body), ctx.tok.encode(&prompt, false, true))?;
+    let ids = ctx
+        .eng
+        .prompt_tokens(&ctx.tok, &prompt, false)
+        .map_err(bad)?;
+    let lim = ctx.limits(&obj(limit_body), ids)?;
     let stream = body
         .get("stream")
         .and_then(|b| b.as_bool())

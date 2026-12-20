@@ -8,6 +8,7 @@ mod dflash;
 mod engine;
 mod generate;
 mod json;
+mod media;
 mod modelfile;
 mod safetensors;
 mod sampler;
@@ -15,6 +16,7 @@ mod server;
 mod setup;
 mod tokenizer;
 mod unicode_tables;
+mod vision;
 
 use std::time::Instant;
 
@@ -214,6 +216,22 @@ fn main() {
                         if cap == per { "OK" } else { "FAIL" }
                     );
                 }
+            }
+            let shard = setup::vision_file();
+            if std::path::Path::new(&shard).exists() {
+                let eye = vision::Vision::load(
+                    &eng.dev,
+                    &shard,
+                    eng.cfg.hidden,
+                    eng.cfg.rms_eps,
+                    eng.npu,
+                )
+                .unwrap_or_else(|e| panic!("{e}"));
+                for (line, ok) in eye.selftest() {
+                    println!("{line} {}", if ok { "OK" } else { "FAIL" });
+                }
+            } else {
+                println!("vision: skipped, {shard} is not on disk");
             }
         }
         Some("--help") | Some("-h") | Some("help") | None => print!("{}", cli::HELP),

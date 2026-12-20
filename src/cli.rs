@@ -25,13 +25,20 @@ mg15: a Rust + Metal inference engine for Muse Glimmer 1.5 30B on Apple Silicon
 
 USAGE
   mg15 run [options] \"prompt\"        one answer, streamed (prompt from stdin if omitted)
-  mg15 chat [options]                 interactive multi-turn chat (/reset, /quit, Ctrl+C stops an answer)
+  mg15 chat [options]                 interactive multi-turn chat (/image <file>, /video <file>, /reset,
+                                      /quit, Ctrl+C stops an answer)
   mg15 serve [options]                OpenAI-compatible HTTP server (chat completions with streaming,
-                                      tools and reasoning; the prompt cache carries over between requests)
+                                      tools, reasoning, images and videos; the prompt cache carries over
+                                      between requests)
 
 OPTIONS
   -e, --effort <low|medium|high|xhigh>  reasoning effort (default low)
   -s, --system <text>         system prompt
+  -i, --image <file|URL>      attach an image to the prompt (repeatable; png, jpeg, heic, webp, ...)
+  -v, --video <file|URL>      attach a video to the prompt (repeatable; mp4, mov, m4v), read at
+                              2 frames per second, at most 96 frames
+      --image-tokens <n>      most tokens one image may take (default 4096, the model's own limit;
+                              smaller is faster and reads less fine detail)
   -n, --max-tokens <n>        max new tokens per answer (default 2048)
   -t, --temp <x>              temperature (default 1.0)      --greedy   temperature 0
       --top-k <n>             (default 64)                   --top-p <x> (default 0.95)
@@ -86,6 +93,8 @@ pub struct Opts {
     pub model_set: bool,
     pub tokenizer_set: bool,
     pub variant: Option<bool>,
+    pub media: Vec<crate::json::Json>,
+    pub image_tokens: usize,
 }
 
 pub fn parse_opts(args: &[String]) -> Opts {
@@ -109,6 +118,8 @@ pub fn parse_opts(args: &[String]) -> Opts {
         model_set: false,
         tokenizer_set: false,
         variant: None,
+        media: vec![],
+        image_tokens: crate::vision::IMAGE_MAX_TOKENS,
     };
     let mut i = 0;
     while i < args.len() {
@@ -144,6 +155,13 @@ pub fn parse_opts(args: &[String]) -> Opts {
             "--greedy" => o.sampler.temperature = 0.0,
             "--effort" | "-e" => o.effort = val(),
             "--system" | "-s" => o.system = Some(val()),
+            "--image" | "-i" => o
+                .media
+                .push(crate::media::part(crate::media::Kind::Image, &val())),
+            "--image-tokens" => o.image_tokens = val().parse().unwrap(),
+            "--video" | "-v" => o
+                .media
+                .push(crate::media::part(crate::media::Kind::Video, &val())),
             "--raw" => o.raw = true,
             "--hide-reasoning" => o.hide_reasoning = true,
             "--ctx" => o.ctx = val().parse().unwrap(),
@@ -297,6 +315,7 @@ pub fn load(o: &Opts) -> (Tokenizer, Engine) {
     }
     let tok = Tokenizer::load(&o.tokenizer).unwrap_or_else(|e| panic!("{e}"));
     let mut eng = Engine::load(&o.model, o.ctx);
+    eng.image_tokens = o.image_tokens.clamp(1, crate::vision::IMAGE_MAX_TOKENS);
     if let Some(d) = &o.drafter {
         if std::path::Path::new(d).exists() {
             eng.load_drafter(d);
@@ -345,6 +364,7 @@ pub fn run(args: &[String], interactive: bool) {
         history.push(Message {
             role: "system".into(),
             content: s.clone(),
+            media: vec![],
         });
     }
 
@@ -352,9 +372,13 @@ pub fn run(args: &[String], interactive: bool) {
                     session: &mut Session,
                     sampler: &mut Sampler,
                     history: &mut Vec<Message>,
-                    user: &str| {
+                    user: &str,
+                    media: Vec<crate::json::Json>| {
         let budget = o.ctx.saturating_sub(o.max_new.min(o.ctx / 2)).max(16);
         let prompt = if o.raw {
+            if !media.is_empty() {
+                eprintln!("{DIM}(--raw has no chat template: attachments ignored){RESET}");
+            }
             let mut p = tok.encode(user, true, true);
             if p.len() > budget {
                 eprintln!(
@@ -369,9 +393,18 @@ pub fn run(args: &[String], interactive: bool) {
             history.push(Message {
                 role: "user".into(),
                 content: user.to_string(),
+                media,
             });
             loop {
-                let p = tok.encode(&chat::render(history, &o.effort, Some(&date)), false, true);
+                let rendered = chat::render(history, &o.effort, Some(&date));
+                let p = match eng.prompt_tokens(&tok, &rendered, true) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("mg15: {e}");
+                        history.pop();
+                        return;
+                    }
+                };
                 let first = history.iter().position(|m| m.role != "system").unwrap();
                 if p.len() <= budget || history.len() - first <= 1 {
                     if p.len() > budget {
@@ -426,6 +459,7 @@ pub fn run(args: &[String], interactive: bool) {
             history.push(Message {
                 role: "assistant".into(),
                 content: pr.parser.answer.trim().to_string(),
+                media: vec![],
             });
         } else {
             println!();
@@ -444,14 +478,22 @@ pub fn run(args: &[String], interactive: bool) {
         } else {
             prompt
         };
-        one_turn(&mut eng, &mut session, &mut sampler, &mut history, &prompt);
+        one_turn(
+            &mut eng,
+            &mut session,
+            &mut sampler,
+            &mut history,
+            &prompt,
+            o.media.clone(),
+        );
         return;
     }
     eprintln!(
-        "{DIM}Muse Glimmer 1.5 30B ({}) | effort={} temp={} top_k={} top_p={} | /reset clears, /quit exits{RESET}",
+        "{DIM}Muse Glimmer 1.5 30B ({}) | effort={} temp={} top_k={} top_p={} | /image <file>, /video <file> attach, /reset clears, /quit exits{RESET}",
         o.model, o.effort, o.sampler.temperature, o.sampler.top_k, o.sampler.top_p
     );
     let stdin = std::io::stdin();
+    let mut pending = o.media.clone();
     loop {
         eprint!("\n{CYAN}> {RESET}");
         let mut line = String::new();
@@ -464,11 +506,52 @@ pub fn run(args: &[String], interactive: bool) {
             "/quit" | "/exit" => break,
             "/reset" => {
                 history.retain(|m| m.role == "system");
+                pending.clear();
                 eprintln!("{DIM}(conversation cleared){RESET}");
+                continue;
+            }
+            cmd if cmd.starts_with("/image") || cmd.starts_with("/video") => {
+                let kind = if cmd.starts_with("/image") {
+                    crate::media::Kind::Image
+                } else {
+                    crate::media::Kind::Video
+                };
+                let rest = cmd[6..].trim();
+                let (target, text) = crate::media::split_locator(rest);
+                if target.is_empty() {
+                    eprintln!("{DIM}(usage: {} <file or URL> [message]){RESET}", &cmd[..6]);
+                    continue;
+                }
+                if !crate::media::is_remote(&target)
+                    && !std::path::Path::new(&crate::media::local_path(&target)).is_file()
+                {
+                    eprintln!("{DIM}(no such file: {target}){RESET}");
+                    continue;
+                }
+                pending.push(crate::media::part(kind, &target));
+                if text.is_empty() {
+                    eprintln!("{DIM}(attached: it goes with your next message){RESET}");
+                    continue;
+                }
+                one_turn(
+                    &mut eng,
+                    &mut session,
+                    &mut sampler,
+                    &mut history,
+                    &text,
+                    std::mem::take(&mut pending),
+                );
                 continue;
             }
             _ => {}
         }
-        one_turn(&mut eng, &mut session, &mut sampler, &mut history, &line);
+        one_turn(
+            &mut eng,
+            &mut session,
+            &mut sampler,
+            &mut history,
+            &line,
+            std::mem::take(&mut pending),
+        );
     }
 }

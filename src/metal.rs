@@ -13,9 +13,9 @@ unsafe extern "C" {
     fn MTLCreateSystemDefaultDevice() -> Id;
     fn objc_getClass(name: *const c_char) -> Id;
     fn sel_registerName(name: *const c_char) -> Sel;
-    fn objc_msgSend();
+    pub(crate) fn objc_msgSend();
     fn objc_retain(o: Id) -> Id;
-    fn objc_release(o: Id);
+    pub(crate) fn objc_release(o: Id);
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(p: *mut c_void);
 }
@@ -31,19 +31,19 @@ pub fn class(name: &str) -> Id {
 
 macro_rules! msg {
     ($ret:ty; $obj:expr, $sel:expr $(, $a:expr => $t:ty)*) => {{
-        let f: unsafe extern "C" fn(Id, Sel $(, $t)*) -> $ret =
-            unsafe { std::mem::transmute(objc_msgSend as unsafe extern "C" fn()) };
+        let f: unsafe extern "C" fn($crate::metal::Id, $crate::metal::Sel $(, $t)*) -> $ret =
+            unsafe { std::mem::transmute($crate::metal::objc_msgSend as unsafe extern "C" fn()) };
         unsafe { f($obj, $sel $(, $a)*) }
     }};
 }
 
 macro_rules! s {
     ($name:literal) => {{
-        static mut CACHE: Sel = std::ptr::null();
+        static mut CACHE: $crate::metal::Sel = std::ptr::null();
         #[allow(unused_unsafe)]
         let v = unsafe {
             if CACHE.is_null() {
-                CACHE = sel($name);
+                CACHE = $crate::metal::sel($name);
             }
             CACHE
         };
@@ -128,6 +128,7 @@ pub const STORAGE_PRIVATE: usize = 2 << 4;
 pub const HAZARD_UNTRACKED: usize = 1 << 8;
 pub const CACHE_DEFAULT: usize = 0;
 
+#[derive(Clone)]
 pub struct Device {
     pub dev: Obj,
     pub queue: Obj,

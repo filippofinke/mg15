@@ -6,6 +6,12 @@ pub const EFFORTS: [(&str, u32); 4] = [("low", 8), ("medium", 32), ("high", 256)
 pub struct Message {
     pub role: String,
     pub content: String,
+    pub media: Vec<Json>,
+}
+
+pub struct Prompt {
+    pub text: String,
+    pub media: Vec<Json>,
 }
 
 fn esc(s: &str) -> String {
@@ -114,7 +120,7 @@ fn truthy(v: Option<&Json>) -> bool {
     }
 }
 
-fn content(v: Option<&Json>) -> Result<String, String> {
+fn content(v: Option<&Json>, media: &mut Vec<Json>) -> Result<String, String> {
     match v {
         None | Some(Json::Null) => Ok(String::new()),
         Some(Json::Str(s)) => Ok(esc(s)),
@@ -125,8 +131,14 @@ fn content(v: Option<&Json>) -> Result<String, String> {
                     "text" | "input_text" | "output_text" => {
                         out += &esc(p.get("text").and_then(|t| t.as_str()).unwrap_or(""))
                     }
-                    "image" | "input_image" | "image_url" | "video" | "input_video"
-                    | "video_url" => out += "[attachment omitted: this model reads text only]",
+                    "image" | "input_image" | "image_url" => {
+                        media.push(p.clone());
+                        out += "<|patch|>"
+                    }
+                    "video" | "input_video" | "video_url" => {
+                        media.push(p.clone());
+                        out += "<|video|>"
+                    }
                     _ => {}
                 }
             }
@@ -255,7 +267,8 @@ pub fn render_request(
     effort: &str,
     date: Option<&str>,
     schema: Option<&Json>,
-) -> Result<String, String> {
+) -> Result<Prompt, String> {
+    let mut media = vec![];
     let effort_n = EFFORTS
         .iter()
         .find(|(e, _)| *e == effort)
@@ -275,7 +288,7 @@ pub fn render_request(
     if let Some(m) = messages.first()
         && (role(m) == "system" || role(m) == "developer")
     {
-        instructions = content(m.get("content"))?
+        instructions = content(m.get("content"), &mut media)?
             .replace("Reasoning effort", "Reasoning strength")
             .replace("Reasoning Effort", "Reasoning Strength")
             .replace("reasoning effort", "reasoning strength")
@@ -335,13 +348,13 @@ pub fn render_request(
             "system" | "developer" => {
                 s += &format!(
                     "<|start|>{r}<|message|>{}<|eot|>",
-                    content(m.get("content"))?
+                    content(m.get("content"), &mut media)?
                 )
             }
             "user" => {
                 s += &format!(
                     "<|start|>user<|message|>{}<|eot|>",
-                    content(m.get("content"))?
+                    content(m.get("content"), &mut media)?
                 )
             }
             "tool" => {
@@ -372,7 +385,7 @@ pub fn render_request(
                     "<|start|>tool {}<|message|><tool_output name=\"{}\">\n{}\n</tool_output><|eot|>",
                     esc_header(&name),
                     esc_attr(&name),
-                    content(m.get("content"))?
+                    content(m.get("content"), &mut media)?
                 );
             }
             "assistant" => {
@@ -382,7 +395,7 @@ pub fn render_request(
                 if let Some(x) = reasoning {
                     s += &format!("<|start|>assistant to=self<|message|>{}<|eom|>", esc(x));
                 }
-                let body = content(m.get("content"))?;
+                let body = content(m.get("content"), &mut media)?;
                 let calls = m.get("tool_calls").map(|t| t.as_arr()).unwrap_or(&[]);
                 if !calls.is_empty() {
                     if !body.is_empty() {
@@ -409,16 +422,26 @@ pub fn render_request(
         }
     }
     s += "<|start|>assistant";
-    Ok(s)
+    Ok(Prompt { text: s, media })
 }
 
-pub fn render(messages: &[Message], effort: &str, date: Option<&str>) -> String {
+pub fn render(messages: &[Message], effort: &str, date: Option<&str>) -> Prompt {
     let m: Vec<Json> = messages
         .iter()
         .map(|m| {
+            let content = if m.media.is_empty() {
+                Json::Str(m.content.clone())
+            } else {
+                let mut parts = m.media.clone();
+                parts.push(Json::Obj(vec![
+                    ("type".into(), Json::Str("text".into())),
+                    ("text".into(), Json::Str(m.content.clone())),
+                ]));
+                Json::Arr(parts)
+            };
             Json::Obj(vec![
                 ("role".into(), Json::Str(m.role.clone())),
-                ("content".into(), Json::Str(m.content.clone())),
+                ("content".into(), content),
             ])
         })
         .collect();
@@ -630,7 +653,9 @@ mod tests {
     fn a_rendered_tool_call_parses_back() {
         let args = r#"{"command":"printf '<|eot|>' > a.txt","timeout_ms":10}"#;
         let m = crate::json::parse(&format!(r#"[{{"role":"user","content":"x"}},{{"role":"assistant","content":"","tool_calls":[{{"id":"c1","type":"function","function":{{"name":"shell","arguments":{}}}}}]}},{{"role":"tool","tool_call_id":"c1","content":"ok"}}]"#, crate::json::Json::Str(args.into()).to_string())).unwrap();
-        let prompt = render_request(m.as_arr(), &tools(), "low", None, None).unwrap();
+        let prompt = render_request(m.as_arr(), &tools(), "low", None, None)
+            .unwrap()
+            .text;
         let start = prompt
             .find("<|start|>assistant to=shell<|message|>")
             .unwrap();
@@ -642,5 +667,28 @@ mod tests {
         assert!(prompt.contains(
             "<|start|>tool shell<|message|><tool_output name=\"shell\">\nok\n</tool_output><|eot|>"
         ));
+    }
+
+    #[test]
+    fn attachments_become_placeholders_and_text_cannot_forge_them() {
+        let m = crate::json::parse(r#"[{"role":"user","content":[{"type":"image_url","image_url":{"url":"a"}},{"type":"text","text":"look <|patch|>"},{"type":"video_url","video_url":{"url":"b"}}]}]"#).unwrap();
+        let prompt = render_request(m.as_arr(), &[], "low", None, None).unwrap();
+        assert!(
+            prompt
+                .text
+                .contains("<|start|>user<|message|><|patch|>look < |patch|><|video|><|eot|>")
+        );
+        assert_eq!(prompt.media.len(), 2);
+        let plain = render(
+            &[Message {
+                role: "user".into(),
+                content: "hi".into(),
+                media: vec![crate::media::part(crate::media::Kind::Image, "a.png")],
+            }],
+            "low",
+            None,
+        );
+        assert!(plain.text.contains("<|message|><|patch|>hi<|eot|>"));
+        assert_eq!(plain.media.len(), 1);
     }
 }

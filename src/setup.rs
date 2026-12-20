@@ -51,6 +51,19 @@ pub fn drafter() -> String {
     path("drafter.glim")
 }
 
+pub fn vision_file() -> String {
+    path(&format!("int4/{}", SHARDS[3]))
+}
+
+pub fn vision_weights() -> Result<String, String> {
+    let dest = vision_file();
+    if !exists(&dest) {
+        eprintln!("[mg15] the vision encoder is not on disk yet (1.7 GB)");
+        fetch(INT4_REPO, SHARDS[3], &dest);
+    }
+    Ok(dest)
+}
+
 const INT4_REPO: &str = "meta-models/Muse-Glimmer-1.5-30B-INT4";
 const EDIT_REPO: &str = "OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored";
 const DRAFTER_REPO: &str = "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant";
@@ -247,7 +260,7 @@ pub fn ensure(o: &mut Opts) {
     }
     if need_model {
         eprintln!(
-            "[mg15] setup done. The downloaded {int4_dir}/*.safetensors (16 GB) are only needed to convert the other variant."
+            "[mg15] setup done. Of the downloaded {int4_dir}/*.safetensors (16 GB), images and videos need the last file; the others are only needed to convert the other variant."
         );
     }
 }

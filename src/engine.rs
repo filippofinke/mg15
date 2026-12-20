@@ -217,6 +217,10 @@ pub struct Engine {
     pub draft: Option<crate::dflash::Drafter>,
     pub last_gpu_ms: f64,
     pub profile: Option<Vec<(&'static str, f64, usize)>>,
+    pub seen: crate::vision::Store,
+    pub vision: Option<crate::vision::Vision>,
+    pub image_tokens: usize,
+    seen_runs: Vec<(usize, usize, usize, usize)>,
 }
 
 const ATT_CHUNK: usize = 1024;
@@ -594,6 +598,10 @@ impl Engine {
             ae,
             last_gpu_ms: 0.0,
             profile: None,
+            seen: Default::default(),
+            vision: None,
+            image_tokens: crate::vision::IMAGE_MAX_TOKENS,
+            seen_runs: vec![],
         };
         eprintln!("[mg15] ready in {:.2}s", t0.elapsed().as_secs_f64());
         e
@@ -912,7 +920,26 @@ impl Engine {
         } else {
             self.kv_high.max(pos0 + b)
         };
-        self.toks.as_mut_slice::<u32>()[..b].copy_from_slice(tokens);
+        self.seen_runs.clear();
+        for (i, (dst, &tok)) in self.toks.as_mut_slice::<u32>()[..b]
+            .iter_mut()
+            .zip(tokens)
+            .enumerate()
+        {
+            if tok & crate::vision::FLAG == 0 {
+                *dst = tok;
+                continue;
+            }
+            *dst = 0;
+            let (item, row) = self
+                .seen
+                .locate(tok)
+                .expect("image token without its image");
+            match self.seen_runs.last_mut() {
+                Some(r) if r.1 == item && r.2 + r.3 == row && r.0 + r.3 == i => r.3 += 1,
+                _ => self.seen_runs.push((i, item, row, 1)),
+            }
+        }
         let mut prof = self.profile.take();
         let shared = if prof.is_none() {
             let cb = self.dev.command_buffer();
@@ -931,6 +958,94 @@ impl Engine {
         let t = rec.finish();
         self.profile = prof;
         self.last_gpu_ms = t * 1e3;
+    }
+
+    pub fn see(
+        &mut self,
+        tok: &crate::tokenizer::Tokenizer,
+        src: &crate::media::Source,
+    ) -> Result<Vec<u32>, String> {
+        use crate::media::Kind;
+        use crate::vision;
+        let key = src.key();
+        if let Some(tokens) = self.seen.find(key) {
+            return Ok(tokens);
+        }
+        let hidden = self.cfg.hidden;
+        if self.vision.is_none() {
+            let shard = crate::setup::vision_weights()?;
+            let t0 = std::time::Instant::now();
+            self.vision = Some(vision::Vision::load(
+                &self.dev,
+                &shard,
+                hidden,
+                self.cfg.rms_eps,
+                self.npu,
+            )?);
+            eprintln!(
+                "[mg15] vision encoder loaded in {:.1} s",
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        let eye = self.vision.as_mut().unwrap();
+        eye.image_max = self.image_tokens;
+        let eye = &*eye;
+        let t0 = std::time::Instant::now();
+        match src.kind {
+            Kind::Image => {
+                let px = crate::media::decode_image(&src.data)?;
+                let emb = eye.image(&px);
+                let rows = emb.len() / hidden;
+                eprintln!(
+                    "[mg15] image {}x{}: {rows} tokens, read in {:.2} s",
+                    px.w,
+                    px.h,
+                    t0.elapsed().as_secs_f64()
+                );
+                Ok(self.seen.insert(&self.dev, key, hidden, &emb, |base| {
+                    vision::image_tokens(base, rows)
+                }))
+            }
+            Kind::Video => {
+                let (frames, times) = crate::media::decode_video(src)?;
+                let (emb, per_group) = eye.video(&frames);
+                let stamps: Vec<Vec<u32>> = times
+                    .iter()
+                    .step_by(2)
+                    .map(|t| tok.encode(&format!("Time: {t:.1}s"), false, false))
+                    .collect();
+                eprintln!(
+                    "[mg15] video {}x{}, {} frames over {:.1} s: {} tokens, read in {:.2} s",
+                    frames[0].w,
+                    frames[0].h,
+                    frames.len(),
+                    times.last().copied().unwrap_or(0.0),
+                    emb.len() / hidden,
+                    t0.elapsed().as_secs_f64()
+                );
+                Ok(self.seen.insert(&self.dev, key, hidden, &emb, |base| {
+                    vision::video_tokens(base, per_group, &stamps)
+                }))
+            }
+        }
+    }
+
+    pub fn prompt_tokens(
+        &mut self,
+        tok: &crate::tokenizer::Tokenizer,
+        prompt: &crate::chat::Prompt,
+        files: bool,
+    ) -> Result<Vec<u32>, String> {
+        let ids = tok.encode(&prompt.text, false, true);
+        if prompt.media.is_empty() {
+            return Ok(ids);
+        }
+        self.seen.begin();
+        let mut media = vec![];
+        for part in &prompt.media {
+            media.push(self.see(tok, &crate::media::from_part(part, files)?)?);
+        }
+        crate::vision::expand(&ids, &media)
     }
 
     pub fn resume_point(&self, common: usize) -> usize {
@@ -974,6 +1089,13 @@ impl Engine {
                 },
             );
             e.dispatch(size3(b, 1, 1), size3(1024, 1, 1));
+            for &(dst, item, row, len) in &self.seen_runs {
+                e.set_pipeline(&self.pipes.copy_rows);
+                e.set_buffer(0, &self.seen.items[item].buf, row * h * 4);
+                e.set_buffer(1, &self.x, 0);
+                e.set_bytes(2, &[h as u32, h as u32, (dst * h) as u32]);
+                e.dispatch(size3((h / 4).div_ceil(256), len, 1), size3(256, 1, 1));
+            }
             e.set_pipeline(&self.pipes.rmsnorm);
             e.set_buffer(0, &self.x, 0);
             e.set_buffer(1, &self.w, self.layers[0].in_norm);

@@ -68,6 +68,16 @@ mg15 serve             # OpenAI-compatible server on http://127.0.0.1:8080/v1
 
 The first run asks which weights you want and downloads them.
 
+### Images and video
+
+```sh
+mg15 run --image photo.jpg "What is in this picture?"
+mg15 run --video clip.mp4 "What happens in this clip?"
+```
+
+In chat, type `/image photo.jpg` or `/video clip.mp4`. The server takes OpenAI-style `image_url`
+and `video_url` parts.
+
 ### Dev mode
 
 ```sh
