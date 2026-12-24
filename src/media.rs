@@ -64,6 +64,59 @@ unsafe extern "C" {
     static kCGImageSourceThumbnailMaxPixelSize: Id;
     static kCGColorSpaceSRGB: Id;
     static AVMediaTypeVideo: Id;
+    static _NSConcreteStackBlock: [*const c_void; 32];
+}
+
+#[repr(C)]
+struct BlockInfo {
+    reserved: usize,
+    size: usize,
+}
+
+#[repr(C)]
+struct FrameBlock {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: unsafe extern "C" fn(*mut FrameBlock, CMTime, Id, CMTime, isize, Id),
+    info: *const BlockInfo,
+    grab: *const Grab,
+}
+
+static FRAME_BLOCK: BlockInfo = BlockInfo {
+    reserved: 0,
+    size: std::mem::size_of::<FrameBlock>(),
+};
+
+type Frame = Option<Result<Pixels, String>>;
+
+struct Grab {
+    stamps: Vec<i64>,
+    got: std::sync::Mutex<(Vec<Option<Frame>>, usize)>,
+    done: std::sync::Condvar,
+}
+
+unsafe extern "C" fn frame_ready(
+    block: *mut FrameBlock,
+    asked: CMTime,
+    image: Id,
+    _actual: CMTime,
+    _result: isize,
+    _error: Id,
+) {
+    let _pool = AutoreleasePool::new();
+    let grab = unsafe { &*(*block).grab };
+    let frame = (!image.is_null()).then(|| rasterize(image, true));
+    let mut got = grab.got.lock().unwrap();
+    let slot =
+        (0..grab.stamps.len()).find(|&i| grab.stamps[i] == asked.value && got.0[i].is_none());
+    if let Some(i) = slot {
+        got.0[i] = Some(frame);
+        got.1 += 1;
+    }
+    if got.1 == grab.stamps.len() {
+        grab.done.notify_all();
+    }
 }
 
 const MAX_SIDE: i32 = 8192;
@@ -389,38 +442,59 @@ fn video_frames(path: &str, max_frames: usize) -> Result<(Vec<Pixels>, Vec<f64>)
     msg!((); generator, s!("setRequestedTimeToleranceBefore:"), zero => CMTime);
     msg!((); generator, s!("setRequestedTimeToleranceAfter:"), zero => CMTime);
     msg!((); generator, s!("setMaximumSize:"), CGSize { w: FRAME_SIDE, h: FRAME_SIDE } => CGSize);
-    let (mut frames, mut times): (Vec<Pixels>, Vec<f64>) = (vec![], vec![]);
-    for i in 0..n {
-        let index = if n > 1 {
-            let step = (total - 1) as f32 / (n - 1) as f32;
-            if i < n / 2 {
-                (i as f32 * step) as usize
+    let plan: Vec<(usize, CMTime)> = (0..n)
+        .map(|i| {
+            let index = if n > 1 {
+                let step = (total - 1) as f32 / (n - 1) as f32;
+                if i < n / 2 {
+                    (i as f32 * step) as usize
+                } else {
+                    ((total - 1) as f32 - (n - 1 - i) as f32 * step) as usize
+                }
             } else {
-                ((total - 1) as f32 - (n - 1 - i) as f32 * step) as usize
-            }
-        } else {
-            0
-        };
-        let at = ((index as f64 + 0.5) / fps)
-            .min(duration - 0.5 / fps)
-            .max(0.0);
-        let _frame_pool = AutoreleasePool::new();
-        let mut err: Id = ptr::null_mut();
-        let when = unsafe { CMTimeMakeWithSeconds(at, 60000) };
-        let image: Id = msg!(Id; generator, s!("copyCGImageAtTime:actualTime:error:"),
-            when => CMTime, ptr::null_mut::<CMTime>() => *mut CMTime, &mut err as *mut Id => *mut Id);
-        if image.is_null() {
-            continue;
-        }
-        let px = rasterize(image, true);
-        unsafe { CFRelease(image) };
+                0
+            };
+            let at = ((index as f64 + 0.5) / fps)
+                .min(duration - 0.5 / fps)
+                .max(0.0);
+            (index, unsafe { CMTimeMakeWithSeconds(at, 60000) })
+        })
+        .collect();
+    let wanted: Id = msg!(Id; class("NSMutableArray"), s!("array"));
+    for (_, when) in &plan {
+        let value: Id = msg!(Id; class("NSValue"), s!("valueWithCMTime:"), *when => CMTime);
+        msg!((); wanted, s!("addObject:"), value => Id);
+    }
+    let grab = Grab {
+        stamps: plan.iter().map(|(_, when)| when.value).collect(),
+        got: std::sync::Mutex::new(((0..n).map(|_| None).collect(), 0)),
+        done: std::sync::Condvar::new(),
+    };
+    let mut block = FrameBlock {
+        isa: (&raw const _NSConcreteStackBlock).cast(),
+        flags: 0,
+        reserved: 0,
+        invoke: frame_ready,
+        info: &FRAME_BLOCK,
+        grab: &grab,
+    };
+    msg!((); generator, s!("generateCGImagesAsynchronouslyForTimes:completionHandler:"),
+        wanted => Id, &mut block as *mut FrameBlock => *mut FrameBlock);
+    let mut got = grab.got.lock().unwrap();
+    while got.1 < n {
+        got = grab.done.wait(got).unwrap();
+    }
+    let (mut frames, mut times): (Vec<Pixels>, Vec<f64>) = (vec![], vec![]);
+    for (frame, (index, _)) in std::mem::take(&mut got.0).into_iter().zip(&plan) {
+        let Some(Some(px)) = frame else { continue };
         let px = px?;
         if frames.first().is_some_and(|f| f.w != px.w || f.h != px.h) {
             continue;
         }
         frames.push(px);
-        times.push(index as f64 / fps);
+        times.push(*index as f64 / fps);
     }
+    drop(got);
     if frames.is_empty() {
         return Err("could not decode any frame of the video".into());
     }

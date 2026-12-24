@@ -71,6 +71,18 @@ struct ConvArgs {
     ldd: u32,
 }
 
+impl Drafter {
+    pub(crate) fn rings(&self) -> impl Iterator<Item = Ring<'_>> {
+        self.kc.iter().chain(&self.vc).map(|buf| Ring {
+            buf,
+            heads: NKV,
+            cap: CAP,
+            dim: D,
+            window: WINDOW,
+        })
+    }
+}
+
 impl Engine {
     pub fn load_drafter(&mut self, path: &str) {
         let t0 = std::time::Instant::now();

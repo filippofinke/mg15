@@ -8,7 +8,7 @@ use crate::tokenizer::{StreamDecoder, Tokenizer};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const MODEL_ID: &str = "muse-glimmer-1.5-30b";
@@ -33,6 +33,95 @@ struct Job {
     kind: Kind,
     body: Json,
     stream: TcpStream,
+    line: Option<Line>,
+}
+
+struct Wire {
+    s: TcpStream,
+    id: String,
+    created: u64,
+    model: String,
+    open: bool,
+    live: bool,
+}
+
+type Line = Arc<Mutex<Wire>>;
+
+const SSE_HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+const FIRST_BEAT: u32 = 10;
+const BEAT: u32 = 15;
+
+fn frame(s: &mut TcpStream, event: &str) -> bool {
+    s.write_all(format!("{:x}\r\n{event}\r\n", event.len()).as_bytes())
+        .is_ok()
+        && s.flush().is_ok()
+}
+
+impl Wire {
+    fn chunk(&mut self, delta: Json) -> bool {
+        let c = obj(vec![
+            ("id", text(&self.id)),
+            ("object", text("chat.completion.chunk")),
+            ("created", num(self.created as f64)),
+            ("model", text(&self.model)),
+            (
+                "choices",
+                Json::Arr(vec![obj(vec![
+                    ("index", num(0)),
+                    ("delta", delta),
+                    ("finish_reason", Json::Null),
+                ])]),
+            ),
+        ]);
+        frame(&mut self.s, &format!("data: {}\n\n", c.to_string()))
+    }
+
+    fn begin(&mut self) -> bool {
+        if self.open {
+            return true;
+        }
+        self.open = true;
+        self.s.write_all(SSE_HEAD).is_ok()
+            && self.chunk(obj(vec![
+                ("role", text("assistant")),
+                ("content", text("")),
+            ]))
+    }
+}
+
+fn pulse(line: Line) {
+    let mut quiet = 0;
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let mut w = line.lock().unwrap();
+        if w.live {
+            return;
+        }
+        quiet += 1;
+        if quiet < if w.open { BEAT } else { FIRST_BEAT } {
+            continue;
+        }
+        quiet = 0;
+        let ok = if w.open {
+            w.chunk(obj(vec![("content", text(""))]))
+        } else {
+            w.begin()
+        };
+        if !ok {
+            return;
+        }
+    }
+}
+
+fn hush(line: &Option<Line>) -> bool {
+    match line {
+        Some(l) => {
+            let mut w = l.lock().unwrap();
+            w.live = true;
+            w.open
+        }
+        None => false,
+    }
 }
 
 struct Fail {
@@ -312,11 +401,32 @@ fn connection(mut s: TcpStream, tx: mpsc::Sender<Job>, key: Option<String>) {
                 "/completions" => Kind::Completion,
                 _ => Kind::Responses,
             };
+            let stream = body.get("stream").and_then(|b| b.as_bool()) == Some(true);
+            let line = match s.try_clone() {
+                Ok(c) if stream && matches!(kind, Kind::Chat) => Some(Arc::new(Mutex::new(Wire {
+                    s: c,
+                    id: new_id("chatcmpl-"),
+                    created: now(),
+                    model: body
+                        .get("model")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or(MODEL_ID)
+                        .to_string(),
+                    open: false,
+                    live: false,
+                }))),
+                _ => None,
+            };
+            crate::live::queued();
             let _ = tx.send(Job {
                 kind,
                 body,
                 stream: s,
+                line: line.clone(),
             });
+            if let Some(line) = line {
+                pulse(line);
+            }
         }
         ("OPTIONS", _) => {
             let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nAllow: GET, POST, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
@@ -347,31 +457,36 @@ fn alive(s: &TcpStream) -> bool {
 struct Sse<'a> {
     s: &'a mut TcpStream,
     ok: bool,
+    line: Option<Line>,
 }
 
 impl Sse<'_> {
     fn open(s: &mut TcpStream) -> Sse<'_> {
-        let ok = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").is_ok();
-        Sse { s, ok }
+        let ok = s.write_all(SSE_HEAD).is_ok();
+        Sse { s, ok, line: None }
+    }
+    fn join(s: &mut TcpStream, line: Line) -> Sse<'_> {
+        let ok = line.lock().unwrap().begin();
+        Sse {
+            s,
+            ok,
+            line: Some(line),
+        }
     }
     fn data(&mut self, payload: &str) {
         if self.ok {
-            let event = format!("data: {payload}\n\n");
-            self.ok = self
-                .s
-                .write_all(format!("{:x}\r\n{event}\r\n", event.len()).as_bytes())
-                .is_ok()
-                && self.s.flush().is_ok();
+            let line = self.line.take();
+            let _held = line.as_ref().map(|l| {
+                let mut w = l.lock().unwrap();
+                w.live = true;
+                w
+            });
+            self.ok = frame(self.s, &format!("data: {payload}\n\n"));
         }
     }
     fn event(&mut self, kind: &str, payload: &str) {
         if self.ok {
-            let event = format!("event: {kind}\ndata: {payload}\n\n");
-            self.ok = self
-                .s
-                .write_all(format!("{:x}\r\n{event}\r\n", event.len()).as_bytes())
-                .is_ok()
-                && self.s.flush().is_ok();
+            self.ok = frame(self.s, &format!("event: {kind}\ndata: {payload}\n\n"));
         }
     }
     fn end(&mut self) {
@@ -565,6 +680,18 @@ struct Turn<'a> {
 }
 
 impl Turn<'_> {
+    fn doing(&self) -> String {
+        use crate::live::tail;
+        if !matches!(self.channel.as_str(), "" | "self" | "user" | "commentary") {
+            return format!("writing a tool call: {}", tail(&self.tool_text));
+        }
+        match self.parts.last() {
+            Some(Part::Reasoning(x)) if self.open => format!("thinking: {}", tail(x)),
+            Some(Part::Text(x, _)) if self.open => format!("answering: {}", tail(x)),
+            Some(Part::Call { name, .. }) => format!("called the tool {name}"),
+            _ => "writing".into(),
+        }
+    }
     fn end_part(&mut self) {
         if self.open {
             self.open = false;
@@ -695,6 +822,7 @@ fn run_turn(
     } = ctx;
     let mut n = 0usize;
     let mut gone = false;
+    let mut first = None;
     let st = session.generate(
         eng,
         &lim.prompt,
@@ -704,6 +832,14 @@ fn run_turn(
         |t| {
             turn.token(tok, t);
             n += 1;
+            let t1 = *first.get_or_insert_with(std::time::Instant::now);
+            crate::live::status(|| {
+                let rate = match t1.elapsed().as_secs_f64() {
+                    s if n > 1 && s > 0.0 => format!(", {:.1} tok/s", (n - 1) as f64 / s),
+                    _ => String::new(),
+                };
+                format!("{n} tokens{rate}, {}", turn.doing())
+            });
             if (n.is_multiple_of(8) && !watch.as_ref().map(alive).unwrap_or(true))
                 || !turn.sink.alive()
             {
@@ -857,7 +993,12 @@ impl Sink for ChatSink<'_> {
     }
 }
 
-fn chat_request(ctx: &mut Ctx, body: &Json, s: &mut TcpStream) -> Result<String, Fail> {
+fn chat_request(
+    ctx: &mut Ctx,
+    body: &Json,
+    s: &mut TcpStream,
+    line: Option<Line>,
+) -> Result<String, Fail> {
     let none = Json::Null;
     let messages = body.get("messages").unwrap_or(&none).as_arr();
     if messages.is_empty() {
@@ -901,11 +1042,21 @@ fn chat_request(ctx: &mut Ctx, body: &Json, s: &mut TcpStream) -> Result<String,
         .and_then(|m| m.as_str())
         .unwrap_or(MODEL_ID)
         .to_string();
-    let id = new_id("chatcmpl-");
-    let created = now();
+    let (id, created) = match &line {
+        Some(l) => {
+            let w = l.lock().unwrap();
+            (w.id.clone(), w.created)
+        }
+        None => (new_id("chatcmpl-"), now()),
+    };
     let watch = s.try_clone().ok();
+    let greeted = line.is_some();
     let mut sink = ChatSink {
-        sse: if stream { Some(Sse::open(s)) } else { None },
+        sse: match line {
+            Some(l) => Some(Sse::join(s, l)),
+            None if stream => Some(Sse::open(s)),
+            None => None,
+        },
         base: vec![
             ("id", text(&id)),
             ("object", text("chat.completion.chunk")),
@@ -915,11 +1066,13 @@ fn chat_request(ctx: &mut Ctx, body: &Json, s: &mut TcpStream) -> Result<String,
         texts: 0,
         calls: 0,
     };
-    sink.chunk(
-        obj(vec![("role", text("assistant")), ("content", text(""))]),
-        None,
-        None,
-    );
+    if !greeted {
+        sink.chunk(
+            obj(vec![("role", text("assistant")), ("content", text(""))]),
+            None,
+            None,
+        );
+    }
     let out = run_turn(ctx, &lim, tools, body, watch, &mut sink);
     let log = log_line("chat", &out);
     if stream {
@@ -1703,6 +1856,7 @@ fn completion_request(ctx: &mut Ctx, body: &Json, s: &mut TcpStream) -> Result<S
     } = ctx;
     let mut n = 0usize;
     let mut gone = false;
+    let mut first = None;
     let st = session.generate(
         eng,
         &lim.prompt,
@@ -1710,6 +1864,15 @@ fn completion_request(ctx: &mut Ctx, body: &Json, s: &mut TcpStream) -> Result<S
         lim.max_new,
         &cli::STOP,
         |t| {
+            let t1 = *first.get_or_insert_with(std::time::Instant::now);
+            crate::live::status(|| {
+                let n = n + 1;
+                let rate = match t1.elapsed().as_secs_f64() {
+                    s if n > 1 && s > 0.0 => format!(", {:.1} tok/s", (n - 1) as f64 / s),
+                    _ => String::new(),
+                };
+                format!("{n} tokens{rate}, writing: {}", crate::live::tail(&all))
+            });
             let piece = if cli::STOP.contains(&t) {
                 dec.flush()
             } else if t >= 200000 {
@@ -1768,6 +1931,57 @@ fn completion_request(ctx: &mut Ctx, body: &Json, s: &mut TcpStream) -> Result<S
     Ok(log)
 }
 
+unsafe extern "C" {
+    fn sysctlbyname(
+        name: *const u8,
+        old: *mut u64,
+        len: *mut usize,
+        new: *const u8,
+        newlen: usize,
+    ) -> i32;
+}
+
+fn chat_memory(asked: Option<f64>) -> f64 {
+    let mut bytes = 0u64;
+    let mut len = 8usize;
+    unsafe {
+        sysctlbyname(
+            c"hw.memsize".as_ptr().cast(),
+            &mut bytes,
+            &mut len,
+            std::ptr::null(),
+            0,
+        );
+    }
+    let spare = (bytes as f64 / (1u64 << 30) as f64 - 24.0) / 4.0;
+    asked.unwrap_or(spare.clamp(1.0, 16.0)).max(0.0)
+}
+
+fn describe(job: &Job) -> String {
+    let count = |key: &str| job.body.get(key).map(|v| v.as_arr().len()).unwrap_or(0);
+    let mut what = match job.kind {
+        Kind::Chat => match count("messages") {
+            1 => "chat request: 1 message".into(),
+            n => format!("chat request: {n} messages"),
+        },
+        Kind::Responses => match count("input") {
+            0 => "responses request".into(),
+            1 => "responses request: 1 input item".into(),
+            n => format!("responses request: {n} input items"),
+        },
+        Kind::Completion => "completion request".into(),
+    };
+    match count("tools") {
+        0 => {}
+        1 => what += ", 1 tool",
+        n => what += &format!(", {n} tools"),
+    }
+    if job.body.get("stream").and_then(|b| b.as_bool()) == Some(true) {
+        what += ", streaming";
+    }
+    what
+}
+
 pub fn serve(args: &[String]) {
     let mut o = cli::parse_opts(args);
     crate::setup::ensure(&mut o);
@@ -1785,8 +1999,10 @@ pub fn serve(args: &[String]) {
             std::thread::spawn(move || connection(s, tx, key));
         }
     });
-    eprintln!(
-        "[mg15] serving http://{}:{}/v1 (model {MODEL_ID}, context {} tokens, effort {}{})",
+    crate::live::start();
+    let room = chat_memory(o.chat_memory);
+    crate::live::note(format!(
+        "serving http://{}:{}/v1 (model {MODEL_ID}, context {} tokens, effort {}{}, {room:.0} GB for other chats)",
         o.host,
         o.port,
         eng.max_ctx,
@@ -1796,28 +2012,54 @@ pub fn serve(args: &[String]) {
         } else {
             ""
         }
-    );
+    ));
+    let mut session = Session::new();
+    session.room = room * 1e9;
     let mut ctx = Ctx {
         tok,
         eng,
-        session: Session::new(),
+        session,
         o,
     };
     for mut job in rx {
+        crate::live::taken();
         if !alive(&job.stream) {
+            hush(&job.line);
+            crate::live::note("request dropped: the client left before its turn");
             continue;
         }
+        crate::live::begin();
+        crate::live::note(describe(&job));
+        crate::live::status(|| "preparing the prompt".into());
         let _ = job.stream.set_write_timeout(Some(Duration::from_secs(30)));
         let r = match job.kind {
-            Kind::Chat => chat_request(&mut ctx, &job.body, &mut job.stream),
+            Kind::Chat => chat_request(&mut ctx, &job.body, &mut job.stream, job.line.clone()),
             Kind::Completion => completion_request(&mut ctx, &job.body, &mut job.stream),
             Kind::Responses => responses_request(&mut ctx, &job.body, &mut job.stream),
         };
+        crate::live::end();
+        if r.is_ok() {
+            hush(&job.line);
+        }
         match r {
-            Ok(log) => eprintln!("[mg15] {log}"),
+            Ok(log) => crate::live::note(log),
             Err(f) => {
-                eprintln!("[mg15] {} {}: {}", f.status, f.code, f.message);
-                respond_error(&mut job.stream, &f);
+                crate::live::note(format!("{} {}: {}", f.status, f.code, f.message));
+                if hush(&job.line) {
+                    let e = obj(vec![(
+                        "error",
+                        obj(vec![
+                            ("message", text(&f.message)),
+                            ("type", text("invalid_request_error")),
+                            ("code", text(f.code)),
+                        ]),
+                    )]);
+                    frame(&mut job.stream, &format!("data: {}\n\n", e.to_string()));
+                    frame(&mut job.stream, "data: [DONE]\n\n");
+                    let _ = job.stream.write_all(b"0\r\n\r\n");
+                } else {
+                    respond_error(&mut job.stream, &f);
+                }
             }
         }
     }

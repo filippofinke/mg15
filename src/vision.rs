@@ -7,7 +7,7 @@ const NPU_TILES: [(usize, usize, usize, usize); 4] = [
     (16, 32, 4, 8),
     (32, 32, 4, 8),
     (16, 128, 4, 16),
-    (64, 128, 4, 64),
+    (128, 64, 4, 64),
 ];
 pub const FLAG: u32 = 1 << 31;
 pub const IMAGE_TOKEN: u32 = 200092;
@@ -37,9 +37,11 @@ pub const FRAME_MAX_TOKENS: usize = 256;
 pub const VIDEO_MAX_FRAMES: usize = 600;
 pub const VIDEO_FPS: f64 = 2.0;
 const PAIRS: usize = 1 << 21;
+const WIDE: usize = 5000;
 const MLP_CHUNK: usize = 8192;
 const BATCH_PATCHES: usize = 4608;
 const STORE_ROWS: usize = 12288;
+const BAND_MIN: usize = 1 << 16;
 
 const W_QKV: usize = 0;
 const W_PROJ: usize = 3 * H * H;
@@ -65,7 +67,6 @@ const E_HALF: u32 = 2;
 const E_ADD: u32 = 4;
 const E_TSCALE: u32 = 8;
 const E_BIAS: u32 = 16;
-const E_TOP: u32 = 32;
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
@@ -166,7 +167,6 @@ struct Mm<'a> {
     y: (&'a Buffer, usize),
     bias: Option<(&'a Buffer, usize)>,
     tscale: Option<&'a Buffer>,
-    top: Option<&'a Buffer>,
     r: usize,
     k: usize,
     t: usize,
@@ -198,7 +198,6 @@ impl<'a> Mm<'a> {
             y,
             bias: None,
             tscale: None,
-            top: None,
             r,
             k,
             t,
@@ -224,6 +223,7 @@ pub struct Vision {
     layernorm: Pipeline,
     rope: Pipeline,
     softmax: Pipeline,
+    attn: Vec<(usize, Pipeline)>,
     merge: Pipeline,
     layers: Vec<(Buffer, Buffer)>,
     misc: Buffer,
@@ -254,8 +254,9 @@ impl Vision {
             .map(|(nt, mt)| ((nt, mt), dev.pipeline(&lib, &format!("vgemm_t{nt}_r{mt}"))))
             .collect();
         let mut fast = vec![];
+        let mut attn = vec![];
         if let Some(nl) = npu.then(|| dev.try_library(NPU_SHADERS).ok()).flatten() {
-            let probe = dev.buffer(16);
+            let probe = dev.buffer(64);
             for (nt, mt, sg, per) in NPU_TILES {
                 let cb = dev.command_buffer();
                 let e = cb.encoder();
@@ -273,7 +274,22 @@ impl Vision {
                     ));
                 }
             }
-            if fast.len() != NPU_TILES.len() {
+            for rows in [32, 64] {
+                let cb = dev.command_buffer();
+                let e = cb.encoder();
+                let cap = dev.pipeline(&nl, &format!("vattn_cap_b{rows}"));
+                e.set_pipeline(&cap);
+                e.set_buffer(0, &probe, 0);
+                e.dispatch(size3(1, 1, 1), size3(128, 1, 1));
+                e.end();
+                cb.commit();
+                cb.wait();
+                let got = probe.as_slice::<u32>();
+                if (got[0] as usize, got[1] as usize) == (rows, rows * 3 / 4) {
+                    attn.push((rows, dev.pipeline(&nl, &format!("vattn_b{rows}"))));
+                }
+            }
+            if fast.len() != NPU_TILES.len() || attn.len() != 2 {
                 fast.clear();
             }
         }
@@ -392,6 +408,7 @@ impl Vision {
             layernorm: dev.pipeline(&lib, "vlayernorm"),
             rope: dev.pipeline(&lib, "vrope"),
             softmax: dev.pipeline(&lib, "vsoftmax"),
+            attn,
             merge: dev.pipeline(&lib, "vmerge"),
             layers,
             misc,
@@ -405,27 +422,19 @@ impl Vision {
 
     fn mm(&self, e: &Encoder, m: Mm) {
         let fast = !self.fast.is_empty() && !self.plain.get();
-        let mt = if m.r < 128 { 32 } else { 128 };
-        let nt = match (m.t <= 16, mt, fast) {
-            (true, _, _) => 16,
-            (false, 128, true) => 64,
-            _ => 32,
+        let (nt, mt) = match (m.t <= 16, m.r < 128, fast) {
+            (true, true, _) => (16, 32),
+            (true, false, _) => (16, 128),
+            (false, true, _) => (32, 32),
+            (false, false, true) => (128, 64),
+            (false, false, false) => (32, 128),
         };
         let set = if fast { &self.fast } else { &self.gemm };
         let p = &set.iter().find(|g| g.0 == (nt, mt)).unwrap().1;
         e.set_pipeline(p);
         e.set_buffer(0, m.w.0, m.w.1 * 2);
         e.set_buffer(1, m.x.0, m.x.1 * 2);
-        e.set_buffer(
-            2,
-            m.y.0,
-            m.y.1
-                * if m.epi & E_HALF != 0 || m.top.is_some() {
-                    2
-                } else {
-                    4
-                },
-        );
+        e.set_buffer(2, m.y.0, m.y.1 * if m.epi & E_HALF != 0 { 2 } else { 4 });
         let mut epi = m.epi;
         match m.bias {
             Some((b, off)) => {
@@ -440,10 +449,6 @@ impl Vision {
                 epi |= E_TSCALE;
             }
             None => e.set_buffer(4, &self.zero, 0),
-        }
-        if let Some(b) = m.top {
-            e.set_buffer(4, b, 0);
-            epi |= E_TOP | E_HALF;
         }
         e.set_bytes(
             5,
@@ -514,12 +519,16 @@ impl Vision {
             inv[nat] = pos as u32;
         }
 
-        let xp = dev.buffer((n + 32) * PDIM * 2);
-        for (dst, &nat) in xp.as_mut_slice::<u16>().chunks_exact_mut(PDIM).zip(&order) {
-            for (d, &v) in dst.iter_mut().zip(&patches[nat * PDIM..][..PDIM]) {
-                *d = half(v);
-            }
-        }
+        let xp = dev.buffer((n + 128) * PDIM * 2);
+        bands(
+            &mut xp.as_mut_slice::<u16>()[..n * PDIM],
+            PDIM,
+            |pos, dst| {
+                for (d, &v) in dst.iter_mut().zip(&patches[order[pos] * PDIM..][..PDIM]) {
+                    *d = half(v);
+                }
+            },
+        );
         let x = dev.buffer(n * H * 4);
         let cs = dev.buffer(n * HD * 4);
         let frame_pos = self.position_embeddings(h, w);
@@ -555,35 +564,26 @@ impl Vision {
             .map(|&(a, b)| (b - a).div_ceil(8) * 8)
             .max()
             .unwrap();
-        let xn = dev.buffer((n + 32) * H * 2);
+        let xn = dev.buffer((n + 128) * H * 2);
         let qkv = dev.buffer(n * 3 * H * 4);
         let q = dev.buffer((HEADS * n + 160) * HD * 2);
         let k = dev.buffer((HEADS * n + 160) * HD * 2);
-        let vt = dev.buffer((HEADS * HD * n + 64) * 2);
-        let ao = dev.buffer((n + 32) * H * 2);
+        let vt = dev.buffer((HEADS * n + 160) * HD * 2);
+        let ao = dev.buffer((n + 128) * H * 2);
         let packed = !self.fast.is_empty() && !self.plain.get();
         let sc = dev.buffer(if packed { 64 } else { HEADS * pairs * 4 });
-        let pr = dev.buffer((HEADS * pairs + 32 * widest) * 2);
+        let pr = dev.buffer(if packed {
+            64
+        } else {
+            (HEADS * pairs + 32 * widest) * 2
+        });
         let rs = dev.buffer(HEADS * (n + 32) * 4);
-        let tops = dev.buffer(
-            win.iter()
-                .chain(&full)
-                .map(|&(a, b)| HEADS * cap(b - a) * (b - a).div_ceil(32) * 4)
-                .max()
-                .unwrap()
-                + 64,
-        );
         let chunk = n.min(MLP_CHUNK);
-        let hb = dev.buffer((chunk + 32) * MLP * 2);
+        let hb = dev.buffer((chunk + 128) * MLP * 2);
 
-        let submit = |f: &dyn Fn(&Encoder)| {
-            let cb = dev.command_buffer();
-            let e = cb.encoder();
-            f(&e);
-            e.end();
-            cb.commit();
-            cb.wait();
-        };
+        let cb = dev.command_buffer();
+        let e = cb.encoder();
+        let submit = |f: &dyn Fn(&Encoder)| f(&e);
         submit(&|e| {
             let mut g = Mm::new((&self.misc, M_PATCH), (&xp, 0), (&x, 0), H, PDIM, n);
             g.epi = E_ADD;
@@ -604,43 +604,42 @@ impl Vision {
                 e.set_buffer(2, &q, 0);
                 e.set_buffer(3, &k, 0);
                 e.set_buffer(4, &vt, 0);
-                e.set_bytes(5, &[n as u32, (HD as f32).powf(-0.5).to_bits()]);
+                e.set_bytes(
+                    5,
+                    &[n as u32, (HD as f32).powf(-0.5).to_bits(), packed as u32],
+                );
                 e.dispatch(size3(1, HEADS, n), size3(HD / 2, 1, 1));
                 for &(a, b) in segs {
                     let nk = b - a;
+                    if packed {
+                        let (rows, p) = &self.attn[(nk > WIDE) as usize];
+                        e.set_pipeline(p);
+                        e.set_buffer(0, &q, 0);
+                        e.set_buffer(1, &k, 0);
+                        e.set_buffer(2, &vt, 0);
+                        e.set_buffer(3, &ao, 0);
+                        e.set_bytes(4, &[n as u32, a as u32, nk as u32, H as u32]);
+                        e.dispatch(size3(nk.div_ceil(*rows), HEADS, 1), size3(128, 1, 1));
+                        continue;
+                    }
                     let nk8 = nk.div_ceil(8) * 8;
                     let rows = cap(nk);
                     let mut q0 = 0;
                     while q0 < nk {
                         let tq = rows.min(nk - q0);
-                        let scores = if packed { &pr } else { &sc };
                         let mut g =
-                            Mm::new((&k, a * HD), (&q, (a + q0) * HD), (scores, 0), nk, HD, tq);
+                            Mm::new((&k, a * HD), (&q, (a + q0) * HD), (&sc, 0), nk, HD, tq);
                         g.ldy = nk8;
                         g.z = HEADS;
                         g.wz = n * HD;
                         g.xz = n * HD;
                         g.yz = rows * nk8;
-                        let tile = if nk < 128 { 32 } else { 128 };
-                        if packed {
-                            g.top = Some(&tops);
-                            g.sz = rows;
-                        }
                         self.mm(e, g);
                         e.set_pipeline(&self.softmax);
-                        e.set_buffer(0, scores, 0);
+                        e.set_buffer(0, &sc, 0);
                         e.set_buffer(1, &pr, 0);
                         e.set_buffer(2, &rs, 0);
-                        e.set_buffer(4, &tops, 0);
-                        e.set_bytes(
-                            3,
-                            &[
-                                nk as u32,
-                                nk8 as u32,
-                                rows as u32,
-                                if packed { tile } else { 0 } as u32,
-                            ],
-                        );
+                        e.set_bytes(3, &[nk as u32, nk8 as u32, rows as u32]);
                         e.dispatch(size3(tq, HEADS, 1), size3(128, 1, 1));
                         let mut g = Mm::new((&vt, a), (&pr, 0), (&ao, (a + q0) * H), HD, nk8, tq);
                         g.ldw = n;
@@ -685,9 +684,9 @@ impl Vision {
             let (f, by, bx) = (mi / (mh * mw), mi % (mh * mw) / mw, mi % mw);
             *s = inv[f * hw + (by * MERGE + sub / MERGE) * w + bx * MERGE + sub % MERGE];
         }
-        let mg = dev.buffer((m + 32) * MDIM * 2);
-        let g1 = dev.buffer((m + 32) * AH * 2);
-        let g2 = dev.buffer((m + 32) * AH * 2);
+        let mg = dev.buffer((m + 128) * MDIM * 2);
+        let g1 = dev.buffer((m + 128) * AH * 2);
+        let g2 = dev.buffer((m + 128) * AH * 2);
         let out = dev.buffer(m * self.out * 4);
         submit(&|e| {
             self.norm(e, &x, (&self.norms, 2 * H, 3 * H), &xn, n, true);
@@ -707,6 +706,9 @@ impl Vision {
                 Mm::new((&self.misc, M_OUT), (&g2, 0), (&out, 0), self.out, AH, m),
             );
         });
+        e.end();
+        cb.commit();
+        cb.wait();
         let mut res = out.as_slice::<f32>()[..m * self.out].to_vec();
         for row in res.chunks_exact_mut(self.out) {
             let ms = row.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / self.out as f64;
@@ -825,6 +827,25 @@ fn resample_taps(src: usize, dst: usize) -> Vec<(usize, Vec<i32>)> {
         .collect()
 }
 
+fn bands<T: Send>(out: &mut [T], stride: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let rows = out.len() / stride;
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |c| c.get())
+        .min(out.len() / BAND_MIN)
+        .max(1);
+    let share = rows.div_ceil(workers).max(1);
+    std::thread::scope(|s| {
+        for (part, band) in out.chunks_mut(share * stride).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (i, row) in band.chunks_exact_mut(stride).enumerate() {
+                    f(part * share + i, row);
+                }
+            });
+        }
+    });
+}
+
 pub fn resize(src: &Pixels, w: usize, h: usize) -> Pixels {
     let clip = |v: i32| (v >> RESAMPLE_BITS).clamp(0, 255) as u8;
     let mut cur = Pixels {
@@ -835,11 +856,8 @@ pub fn resize(src: &Pixels, w: usize, h: usize) -> Pixels {
     if w != cur.w {
         let taps = resample_taps(cur.w, w);
         let mut out = vec![0u8; w * cur.h * 3];
-        for (row, dst) in cur
-            .rgb
-            .chunks_exact(cur.w * 3)
-            .zip(out.chunks_exact_mut(w * 3))
-        {
+        bands(&mut out, w * 3, |y, dst| {
+            let row = &cur.rgb[y * cur.w * 3..][..cur.w * 3];
             for ((lo, k), px) in taps.iter().zip(dst.chunks_exact_mut(3)) {
                 let mut acc = [1i32 << (RESAMPLE_BITS - 1); 3];
                 for (j, &kv) in k.iter().enumerate() {
@@ -850,7 +868,7 @@ pub fn resize(src: &Pixels, w: usize, h: usize) -> Pixels {
                 }
                 px.copy_from_slice(&[clip(acc[0]), clip(acc[1]), clip(acc[2])]);
             }
-        }
+        });
         cur = Pixels {
             w,
             h: cur.h,
@@ -861,9 +879,9 @@ pub fn resize(src: &Pixels, w: usize, h: usize) -> Pixels {
         let taps = resample_taps(cur.h, h);
         let stride = cur.w * 3;
         let mut out = vec![0u8; stride * h];
-        let mut acc = vec![0i32; stride];
-        for ((lo, k), dst) in taps.iter().zip(out.chunks_exact_mut(stride)) {
-            acc.fill(1i32 << (RESAMPLE_BITS - 1));
+        bands(&mut out, stride, |y, dst| {
+            let (lo, k) = &taps[y];
+            let mut acc = vec![1i32 << (RESAMPLE_BITS - 1); stride];
             for (j, &kv) in k.iter().enumerate() {
                 let row = &cur.rgb[(lo + j) * stride..][..stride];
                 for (a, &s) in acc.iter_mut().zip(row) {
@@ -873,7 +891,7 @@ pub fn resize(src: &Pixels, w: usize, h: usize) -> Pixels {
             for (d, &a) in dst.iter_mut().zip(&acc) {
                 *d = clip(a);
             }
-        }
+        });
         cur = Pixels {
             w: cur.w,
             h,
@@ -888,7 +906,7 @@ pub fn patchify(frames: &[&Pixels]) -> (Vec<f32>, usize, usize) {
     let (gh, gw) = (h / PATCH, w / PATCH);
     let plane = PATCH * PATCH;
     let mut out = vec![0f32; gh * gw * PDIM];
-    for (p, dst) in out.chunks_exact_mut(PDIM).enumerate() {
+    bands(&mut out, PDIM, |p, dst| {
         let (gy, gx) = (p / gw, p % gw);
         for (f, frame) in frames.iter().enumerate() {
             for py in 0..PATCH {
@@ -901,8 +919,22 @@ pub fn patchify(frames: &[&Pixels]) -> (Vec<f32>, usize, usize) {
                 }
             }
         }
-    }
+    });
     (out, gh, gw)
+}
+
+fn spread<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |c| c.get())
+        .min(items.len().max(1));
+    let share = items.len().div_ceil(workers).max(1);
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = items
+            .chunks(share)
+            .map(|part| s.spawn(|| part.iter().map(&f).collect::<Vec<R>>()))
+            .collect();
+        jobs.into_iter().flat_map(|j| j.join().unwrap()).collect()
+    })
 }
 
 impl Vision {
@@ -915,10 +947,9 @@ impl Vision {
 
     pub fn video(&self, frames: &[Pixels]) -> (Vec<f32>, usize) {
         let (gh, gw) = grid_for(frames[0].h, frames[0].w, FRAME_MAX_TOKENS);
-        let small: Vec<Pixels> = frames
-            .iter()
-            .map(|f| resize(f, gw * PATCH * MERGE, gh * PATCH * MERGE))
-            .collect();
+        let small: Vec<Pixels> = spread(frames, |f| {
+            resize(f, gw * PATCH * MERGE, gh * PATCH * MERGE)
+        });
         let groups: Vec<(&Pixels, &Pixels)> = small
             .chunks(2)
             .map(|c| (&c[0], c.last().unwrap()))
@@ -927,10 +958,7 @@ impl Vision {
         let batch = (BATCH_PATCHES / per_group).max(1);
         let mut out = Vec::with_capacity(groups.len() * gh * gw * self.out);
         for chunk in groups.chunks(batch) {
-            let mut patches = Vec::with_capacity(chunk.len() * per_group * PDIM);
-            for (a, b) in chunk {
-                patches.extend(patchify(&[a, b]).0);
-            }
+            let patches = spread(chunk, |(a, b)| patchify(&[a, b]).0).concat();
             out.extend(self.encode(&patches, chunk.len(), gh * MERGE, gw * MERGE));
         }
         (out, gh * gw)
@@ -969,8 +997,8 @@ fn projections(row: &[f32]) -> [f32; 4] {
 impl Vision {
     fn check_gemm(&self, t: usize, r: usize, k: usize, epi: u32) -> f64 {
         let (w, x, y, bias) = (
-            self.dev.buffer(r * k * 2),
-            self.dev.buffer(t * k * 2),
+            self.dev.buffer((r + 128) * k * 2),
+            self.dev.buffer((t + 128) * k * 2),
             self.dev.buffer(t * r * 4),
             self.dev.buffer(r * 4),
         );

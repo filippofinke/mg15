@@ -8,6 +8,7 @@ mod dflash;
 mod engine;
 mod generate;
 mod json;
+mod live;
 mod media;
 mod modelfile;
 mod safetensors;

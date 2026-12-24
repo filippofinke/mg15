@@ -1,4 +1,4 @@
-use crate::engine::{Engine, MAX_T, Path};
+use crate::engine::{Engine, Kept, MAX_T, Path};
 use crate::sampler::Sampler;
 use std::time::Instant;
 
@@ -25,9 +25,43 @@ impl Stats {
     }
 }
 
+fn reading(done: usize, new: usize, cached: usize, t0: Instant) {
+    crate::live::status(|| {
+        let rate = match t0.elapsed().as_secs_f64() {
+            s if done > 0 && s > 0.0 => format!(", {:.0} tok/s", done as f64 / s),
+            _ => String::new(),
+        };
+        let kept = if cached > 0 {
+            format!(" ({cached} already cached)")
+        } else {
+            String::new()
+        };
+        format!("reading the prompt: {done} of {new} tokens{kept}{rate}")
+    });
+}
+
+struct Chat {
+    id: u64,
+    tokens: Vec<u32>,
+    kept: Kept,
+    used: u64,
+}
+
 pub struct Session {
     pub cached: Vec<u32>,
     pub tuner: Option<Tuner>,
+    pub room: f64,
+    chats: Vec<Chat>,
+    live: Option<u64>,
+    asked: usize,
+    dirty: bool,
+    clock: u64,
+}
+
+const ANCHOR_MIN: usize = 2048;
+
+fn shared(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
 pub const MAX_DRAFT: usize = crate::dflash::BLOCK - 1;
@@ -215,7 +249,149 @@ impl Session {
         Session {
             cached: vec![],
             tuner: None,
+            room: 0.0,
+            chats: vec![],
+            live: None,
+            asked: 0,
+            dirty: false,
+            clock: 0,
         }
+    }
+
+    fn held(&self) -> f64 {
+        self.chats
+            .iter()
+            .map(|c| c.kept.bytes() + (c.tokens.len() * 4) as f64)
+            .sum()
+    }
+
+    fn park(&mut self, eng: &mut Engine, hold: Option<u64>) -> usize {
+        if !self.dirty || self.cached.is_empty() {
+            return 0;
+        }
+        self.dirty = false;
+        let own = self
+            .live
+            .and_then(|id| self.chats.iter().position(|c| c.id == id));
+        let (i, same) = match own {
+            Some(i) => (i, shared(&self.chats[i].tokens, &self.cached)),
+            None => {
+                let near = self
+                    .chats
+                    .iter()
+                    .map(|c| (shared(&c.tokens, &self.cached), c))
+                    .max_by_key(|x| x.0);
+                let (same, kept) = match near {
+                    Some((s, c)) => (s, c.kept.fork(s)),
+                    None => (0, Kept::default()),
+                };
+                self.chats.push(Chat {
+                    id: self.clock,
+                    tokens: vec![],
+                    kept,
+                    used: 0,
+                });
+                self.live = Some(self.clock);
+                (self.chats.len() - 1, same)
+            }
+        };
+        let c = &mut self.chats[i];
+        eng.park(&mut c.kept, same, self.cached.len());
+        let len = c.kept.len();
+        c.tokens.clear();
+        c.tokens.extend_from_slice(&self.cached[..len]);
+        c.used = self.clock;
+        if len == 0 {
+            self.chats.remove(i);
+        }
+        while self.held() > self.room {
+            let old = self
+                .chats
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| Some(c.id) != hold)
+                .min_by_key(|(_, c)| c.used)
+                .map(|(i, _)| i);
+            let Some(i) = old else { break };
+            let gone = self.chats.remove(i);
+            if self.live == Some(gone.id) {
+                self.live = None;
+            }
+            crate::live::note(format!(
+                "dropped a kept chat to make room: {} tokens",
+                gone.tokens.len()
+            ));
+        }
+        len
+    }
+
+    fn settle(&mut self, eng: &mut Engine, prompt: &[u32]) -> (usize, usize) {
+        let top = prompt.len() - 1;
+        let here = shared(&self.cached, prompt).min(top);
+        if self.room <= 0.0 {
+            return (eng.resume_point(here), 0);
+        }
+        self.clock += 1;
+        let mut parked = 0;
+        if here + 1 < self.asked {
+            parked = self.park(eng, None);
+            self.live = None;
+        }
+        let pick = |s: &Session| {
+            s.chats
+                .iter()
+                .map(|c| (c.kept.at(shared(&c.tokens, prompt).min(top)), c.id))
+                .max()
+        };
+        if let Some((far, id)) = pick(self)
+            && far > eng.reach(here)
+        {
+            parked += self.park(eng, Some(id));
+        }
+        let at = match pick(self) {
+            Some((far, id)) if far > eng.reach(here) => {
+                let c = self.chats.iter_mut().find(|c| c.id == id).unwrap();
+                eng.bring(&c.kept, shared(&c.tokens, &self.cached), far);
+                c.used = self.clock;
+                self.cached.clear();
+                self.cached.extend_from_slice(&c.tokens[..far]);
+                self.live = (far == c.tokens.len()).then_some(id);
+                far
+            }
+            _ => eng.resume_point(here),
+        };
+        let fork = match self.live {
+            None => self
+                .chats
+                .iter()
+                .map(|c| shared(&c.tokens, prompt).min(top))
+                .max()
+                .unwrap_or(0),
+            Some(_) => 0,
+        };
+        if parked > 0 || at > here {
+            let gb = self.held() / 1e9;
+            let n = self.chats.len();
+            crate::live::note(match (parked, at > here) {
+                (0, _) => format!("picked up a kept chat at {at} tokens ({n} kept, {gb:.1} GB)"),
+                (p, true) => format!(
+                    "switched chats: kept {p} tokens, picked up at {at} ({n} kept, {gb:.1} GB)"
+                ),
+                (p, false) => {
+                    format!("new chat, kept the last one: {p} tokens ({n} kept, {gb:.1} GB)")
+                }
+            });
+        }
+        self.asked = prompt.len();
+        self.dirty = true;
+        (
+            at,
+            if fork >= at && fork >= ANCHOR_MIN {
+                fork
+            } else {
+                0
+            },
+        )
     }
 
     pub fn generate_spec(
@@ -231,23 +407,21 @@ impl Session {
             prompt_tokens: prompt.len(),
             ..Default::default()
         };
-        let mut common = self
-            .cached
-            .iter()
-            .zip(prompt)
-            .take_while(|(a, b)| a == b)
-            .count();
-        if common >= prompt.len() {
-            common = prompt.len() - 1;
-        }
-        common = eng.resume_point(common);
+        let (common, anchor) = self.settle(eng, prompt);
         st.reused_tokens = common;
         self.cached.truncate(common);
         let t0 = Instant::now();
         let greedy = sampler.cfg.temperature <= 0.0;
         let mut pos = common;
+        if pos == anchor {
+            eng.snapshot(pos, true);
+        }
+        reading(0, prompt.len() - common, common, t0);
         while pos < prompt.len() {
-            let b = (prompt.len() - pos).min(MAX_T);
+            let mut b = (prompt.len() - pos).min(MAX_T);
+            if pos < anchor && anchor < pos + b {
+                b = anchor - pos;
+            }
             let last = pos + b == prompt.len();
             let path = if b >= eng.gemm_min_t {
                 Path::Gemm
@@ -258,7 +432,12 @@ impl Session {
             eng.forward_pass(&prompt[pos..pos + b], pos, if last { 1 } else { 0 }, path);
             st.forward_passes += 1;
             pos += b;
+            if pos == anchor {
+                eng.snapshot(pos, true);
+            }
+            reading(pos - common, prompt.len() - common, common, t0);
         }
+        eng.snapshot(prompt.len() - 1, false);
         self.cached.extend_from_slice(&prompt[common..]);
         st.prefill_s = t0.elapsed().as_secs_f64();
 
@@ -451,20 +630,34 @@ impl Session {
             prompt_tokens: prompt.len(),
             ..Default::default()
         };
-        let mut common = self
-            .cached
-            .iter()
-            .zip(prompt)
-            .take_while(|(a, b)| a == b)
-            .count();
-        if common >= prompt.len() {
-            common = prompt.len() - 1;
-        }
-        common = eng.resume_point(common);
+        let (common, anchor) = self.settle(eng, prompt);
         st.reused_tokens = common;
         self.cached.truncate(common);
         let t0 = Instant::now();
-        eng.forward(&prompt[common..], common, 1);
+        let mut pos = common;
+        if pos == anchor {
+            eng.snapshot(pos, true);
+        }
+        reading(0, prompt.len() - common, common, t0);
+        while pos < prompt.len() {
+            let mut b = (prompt.len() - pos).min(MAX_T);
+            if pos < anchor && anchor < pos + b {
+                b = anchor - pos;
+            }
+            let last = pos + b == prompt.len();
+            let path = if b >= eng.gemm_min_t {
+                Path::Gemm
+            } else {
+                Path::Matvec
+            };
+            eng.forward_pass(&prompt[pos..pos + b], pos, if last { 1 } else { 0 }, path);
+            pos += b;
+            if pos == anchor {
+                eng.snapshot(pos, true);
+            }
+            reading(pos - common, prompt.len() - common, common, t0);
+        }
+        eng.snapshot(prompt.len() - 1, false);
         st.forward_passes += 1;
         self.cached.extend_from_slice(&prompt[common..]);
         st.prefill_s = t0.elapsed().as_secs_f64();

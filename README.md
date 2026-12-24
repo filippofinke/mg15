@@ -27,7 +27,7 @@ Images and video, time to first token:
 
 | | image 448×448 | image 1024×768 | image 4032×3024 | 30 s video |
 |---|---|---|---|---|
-| **mg15** | **0.6 s** | **2.1–2.3 s** | **11.7–13.0 s** | **18.4–20.5 s** |
+| **mg15** | **0.5–0.6 s** | **1.9–2.0 s** | **9.2–9.9 s** | **15.4–15.8 s** |
 | Meta `muse-inference` 0.1.0rc7 | 0.9 s | 3.1 s | 3.2 s, shrunk to ¼ | 60–61 s |
 | MLX (oMLX 0.8.7) | 1.2–1.3 s | 3.1–3.8 s | 13.8–16.0 s | no video |
 | llama.cpp b13550 | 1.3 s | 4.3–4.4 s | 22.4–22.6 s | 67–68 s |

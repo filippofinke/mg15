@@ -32,7 +32,7 @@ USAGE
                                       between requests)
 
 OPTIONS
-  -e, --effort <low|medium|high|xhigh>  reasoning effort (default low)
+  -e, --effort <low|medium|high|xhigh>  reasoning effort (default xhigh)
   -s, --system <text>         system prompt
   -i, --image <file|URL>      attach an image to the prompt (repeatable; png, jpeg, heic, webp, ...)
   -v, --video <file|URL>      attach a video to the prompt (repeatable; mp4, mov, m4v), read at
@@ -45,7 +45,7 @@ OPTIONS
       --seed <n>              sampling seed
       --hide-reasoning        do not print the model's reasoning
       --raw                   no chat template: plain text continuation of the prompt
-      --ctx <n>               context size in tokens (default 32768)
+      --ctx <n>               context size in tokens (default 262144)
       --no-stats              do not print speed statistics
       --no-draft              plain decoding (no speculative decoding with the DFlash-2 drafter)
       --drafter <file>        drafter model (default drafter.glim in the model folder)
@@ -57,6 +57,9 @@ OPTIONS
       --host <addr>           serve: address to listen on (default 127.0.0.1)
       --port <n>              serve: port (default 8080)
       --api-key <key>         serve: require the header Authorization: Bearer <key>
+      --chat-memory <GB>      serve: memory for chats set aside while another one runs, so that
+                              switching between them does not read them again (default: a
+                              quarter of the RAM above 24 GB; 0 keeps one chat only)
       --uncensored | --original   which weights to use (and to set up, if neither is there yet)
   -m, --model <file.glim>     a specific model file (no automatic setup)
       --tokenizer <file>      (default int4/tokenizer.json in the model folder)
@@ -89,6 +92,7 @@ pub struct Opts {
     pub host: String,
     pub port: u16,
     pub api_key: Option<String>,
+    pub chat_memory: Option<f64>,
     pub max_new_set: bool,
     pub model_set: bool,
     pub tokenizer_set: bool,
@@ -103,17 +107,18 @@ pub fn parse_opts(args: &[String]) -> Opts {
         tokenizer: crate::setup::tokenizer(),
         max_new: 2048,
         sampler: SamplerCfg::default(),
-        effort: "low".into(),
+        effort: "xhigh".into(),
         system: None,
         raw: false,
         hide_reasoning: false,
-        ctx: 32768,
+        ctx: 262144,
         stats: true,
         drafter: Some(crate::setup::drafter()),
         positional: vec![],
         host: "127.0.0.1".into(),
         port: 8080,
         api_key: None,
+        chat_memory: None,
         max_new_set: false,
         model_set: false,
         tokenizer_set: false,
@@ -165,6 +170,7 @@ pub fn parse_opts(args: &[String]) -> Opts {
             "--raw" => o.raw = true,
             "--hide-reasoning" => o.hide_reasoning = true,
             "--ctx" => o.ctx = val().parse().unwrap(),
+            "--chat-memory" => o.chat_memory = Some(val().parse().unwrap()),
             "--no-stats" => o.stats = false,
             "--no-draft" => o.drafter = None,
             "--drafter" => o.drafter = Some(val()),

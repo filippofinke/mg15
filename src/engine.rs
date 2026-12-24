@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::metal::*;
 use crate::modelfile::ModelFile;
+use std::rc::Rc;
 use std::time::Instant;
 
 pub const SHADERS: &str = include_str!("shaders/kernels.metal");
@@ -200,12 +201,13 @@ pub struct Engine {
     pub dblock: Option<usize>,
     pub dprof: bool,
     pub kv_high: usize,
+    ring_base: usize,
+    snaps: Vec<Rc<Snap>>,
     pub pre8: Option<[Pipeline; 3]>,
     pub prefill_i8: bool,
     pub prefill_attn: bool,
-    pub attn_mm: Option<(Pipeline, Pipeline)>,
+    pub attn_mm: Option<Pipeline>,
     pub(crate) qh: Buffer,
-    pub(crate) ae: Buffer,
     pub act_f16: bool,
     pub npu: bool,
     pub capture_layers: Vec<usize>,
@@ -239,6 +241,105 @@ pub const GEMM2_TILES: [(usize, usize, usize, usize); 10] = [
 ];
 const WIDE_ROWS: usize = 16384;
 const ROLLBACK: usize = 3584;
+const MAX_SNAPS: usize = 2;
+const KEPT_ROWS: usize = 1024;
+
+pub(crate) struct Ring<'a> {
+    pub(crate) buf: &'a Buffer,
+    pub(crate) heads: usize,
+    pub(crate) cap: usize,
+    pub(crate) dim: usize,
+    pub(crate) window: usize,
+}
+
+impl Ring<'_> {
+    fn words(&self, pos: usize) -> usize {
+        self.heads * pos.min(self.window) * self.dim
+    }
+
+    fn runs(&self, pos: usize) -> Vec<(usize, usize)> {
+        let mut runs = vec![];
+        for h in 0..self.heads {
+            let mut p = pos - pos.min(self.window);
+            while p < pos {
+                let slot = p % self.cap;
+                let n = (pos - p).min(self.cap - slot);
+                runs.push(((h * self.cap + slot) * self.dim, n * self.dim));
+                p += n;
+            }
+        }
+        runs
+    }
+
+    fn save(&self, pos: usize, out: &mut [u16]) {
+        let ring = self.buf.as_slice::<u16>();
+        let mut at = 0;
+        for (from, n) in self.runs(pos) {
+            out[at..at + n].copy_from_slice(&ring[from..from + n]);
+            at += n;
+        }
+    }
+
+    fn load(&self, pos: usize, saved: &[u16]) {
+        let ring = self.buf.as_mut_slice::<u16>();
+        let mut at = 0;
+        for (to, n) in self.runs(pos) {
+            ring[to..to + n].copy_from_slice(&saved[at..at + n]);
+            at += n;
+        }
+    }
+}
+
+pub(crate) struct Snap {
+    pos: usize,
+    data: Vec<u16>,
+    base: bool,
+}
+
+#[derive(Default)]
+pub struct Kept {
+    blocks: Vec<Rc<Vec<u16>>>,
+    snaps: Vec<Rc<Snap>>,
+}
+
+impl Kept {
+    pub fn len(&self) -> usize {
+        self.at(usize::MAX)
+    }
+
+    pub fn at(&self, common: usize) -> usize {
+        self.snaps
+            .iter()
+            .map(|s| s.pos)
+            .filter(|&p| p <= common)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn bytes(&self) -> f64 {
+        let blocks = self
+            .blocks
+            .iter()
+            .map(|b| (b.len() * 2) as f64 / Rc::strong_count(b) as f64);
+        let snaps = self
+            .snaps
+            .iter()
+            .map(|s| (s.data.len() * 2) as f64 / Rc::strong_count(s) as f64);
+        blocks.chain(snaps).sum()
+    }
+
+    pub fn fork(&self, shared: usize) -> Kept {
+        Kept {
+            blocks: self.blocks[..(shared / KEPT_ROWS).min(self.blocks.len())].to_vec(),
+            snaps: self
+                .snaps
+                .iter()
+                .filter(|s| s.base && s.pos <= shared)
+                .cloned()
+                .collect(),
+        }
+    }
+}
 const ATT_COLS: usize = 1024;
 const ATT_ROWS: usize = 32;
 const ATT_KEYS: usize = 128;
@@ -505,18 +606,12 @@ impl Engine {
         };
         let attn_mm = match &npu_lib {
             Some(nl) if npu_own && std::env::var("MG15_ATTN_MM").as_deref() != Ok("0") => {
-                Some((dev.pipeline(nl, "attn_se"), dev.pipeline(nl, "attn_o")))
+                Some(dev.pipeline(nl, "attn_f"))
             }
             _ => None,
         };
-        let am_on = attn_mm.is_some();
         let am_rows = (MAX_T * cfg.heads / cfg.kv_heads).next_multiple_of(ATT_ROWS);
         let qh = dev.buffer(cfg.kv_heads * am_rows * d * 2);
-        let ae = dev.buffer(if am_on {
-            cfg.kv_heads * am_rows * ATT_COLS * 2
-        } else {
-            16
-        });
         let e = Engine {
             embed: lin("embed"),
             lm: lin("lm_head"),
@@ -590,12 +685,13 @@ impl Engine {
                 .and_then(|x| x.parse::<usize>().ok()),
             dprof: std::env::var("MG15_DPROF").is_ok(),
             kv_high: 0,
+            ring_base: 0,
+            snaps: vec![],
             prefill_i8: pre8.is_some(),
             prefill_attn: attn_mm.is_some(),
             pre8,
             attn_mm,
             qh,
-            ae,
             last_gpu_ms: 0.0,
             profile: None,
             seen: Default::default(),
@@ -920,6 +1016,10 @@ impl Engine {
         } else {
             self.kv_high.max(pos0 + b)
         };
+        if pos0 == 0 {
+            self.ring_base = 0;
+        }
+        self.snaps.retain(|s| s.pos <= pos0);
         self.seen_runs.clear();
         for (i, (dst, &tok)) in self.toks.as_mut_slice::<u32>()[..b]
             .iter_mut()
@@ -975,6 +1075,7 @@ impl Engine {
         if self.vision.is_none() {
             let shard = crate::setup::vision_weights()?;
             let t0 = std::time::Instant::now();
+            crate::live::status(|| "loading the vision encoder".into());
             self.vision = Some(vision::Vision::load(
                 &self.dev,
                 &shard,
@@ -982,26 +1083,33 @@ impl Engine {
                 self.cfg.rms_eps,
                 self.npu,
             )?);
-            eprintln!(
-                "[mg15] vision encoder loaded in {:.1} s",
+            crate::live::note(format!(
+                "vision encoder loaded in {:.1} s",
                 t0.elapsed().as_secs_f64()
-            );
+            ));
         }
         let eye = self.vision.as_mut().unwrap();
         eye.image_max = self.image_tokens;
         let eye = &*eye;
         let t0 = std::time::Instant::now();
+        crate::live::status(|| {
+            match src.kind {
+                Kind::Image => "reading an image",
+                Kind::Video => "reading a video",
+            }
+            .into()
+        });
         match src.kind {
             Kind::Image => {
                 let px = crate::media::decode_image(&src.data)?;
                 let emb = eye.image(&px);
                 let rows = emb.len() / hidden;
-                eprintln!(
-                    "[mg15] image {}x{}: {rows} tokens, read in {:.2} s",
+                crate::live::note(format!(
+                    "image {}x{}: {rows} tokens, read in {:.2} s",
                     px.w,
                     px.h,
                     t0.elapsed().as_secs_f64()
-                );
+                ));
                 Ok(self.seen.insert(&self.dev, key, hidden, &emb, |base| {
                     vision::image_tokens(base, rows)
                 }))
@@ -1016,15 +1124,15 @@ impl Engine {
                     .step_by(2)
                     .map(|t| tok.encode(&format!("Time: {t:.1}s"), false, false))
                     .collect();
-                eprintln!(
-                    "[mg15] video {}x{}, {} frames over {:.1} s: {} tokens, read in {:.2} s",
+                crate::live::note(format!(
+                    "video {}x{}, {} frames over {:.1} s: {} tokens, read in {:.2} s",
                     frames[0].w,
                     frames[0].h,
                     frames.len(),
                     times.last().copied().unwrap_or(0.0),
                     emb.len() / hidden,
                     t0.elapsed().as_secs_f64()
-                );
+                ));
                 Ok(self.seen.insert(&self.dev, key, hidden, &emb, |base| {
                     vision::video_tokens(base, per_group, &stamps)
                 }))
@@ -1050,7 +1158,28 @@ impl Engine {
         crate::vision::expand(&ids, &media)
     }
 
-    pub fn resume_point(&self, common: usize) -> usize {
+    fn rings(&self) -> Vec<Ring<'_>> {
+        let own = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.rope)
+            .flat_map(|(li, l)| {
+                [&self.kc[li], &self.vc[li]].map(|buf| Ring {
+                    buf,
+                    heads: self.cfg.kv_heads,
+                    cap: l.kv_cap,
+                    dim: self.cfg.head_dim,
+                    window: self.cfg.sliding_window,
+                })
+            });
+        match &self.draft {
+            Some(d) => own.chain(d.rings()).collect(),
+            None => own.collect(),
+        }
+    }
+
+    fn lost(&self, common: usize) -> bool {
         let ring = self
             .layers
             .iter()
@@ -1060,17 +1189,155 @@ impl Engine {
             .unwrap_or(usize::MAX);
         let lost =
             |window: usize, cap: usize, end: usize| common.saturating_sub(window) + cap < end;
-        if lost(self.cfg.sliding_window, ring, self.kv_high)
+        common < self.ring_base
+            || lost(self.cfg.sliding_window, ring, self.kv_high)
             || (self.draft.is_some()
                 && lost(
                     crate::dflash::WINDOW,
                     crate::dflash::CAP,
                     self.kv_high + crate::dflash::BLOCK,
                 ))
-        {
-            0
-        } else {
-            common
+    }
+
+    pub fn snapshot(&mut self, pos: usize, base: bool) {
+        if pos == 0 || self.lost(pos) || self.snaps.iter().any(|s| s.pos == pos) {
+            return;
+        }
+        let plain = self.snaps.iter().filter(|s| !s.base).count();
+        let old = match self.snaps.iter().position(|s| s.base == base) {
+            Some(i) if base || plain >= MAX_SNAPS => Some(self.snaps.remove(i)),
+            _ => None,
+        };
+        let mut data = old
+            .and_then(|s| Rc::try_unwrap(s).ok())
+            .map(|s| s.data)
+            .unwrap_or_default();
+        let rings = self.rings();
+        data.clear();
+        data.resize(rings.iter().map(|r| r.words(pos)).sum(), 0);
+        let mut at = 0;
+        for r in &rings {
+            let n = r.words(pos);
+            r.save(pos, &mut data[at..at + n]);
+            at += n;
+        }
+        drop(rings);
+        self.snaps.push(Rc::new(Snap { pos, data, base }));
+    }
+
+    fn rewind(&mut self, snap: &Snap) {
+        let mut at = 0;
+        for r in &self.rings() {
+            let n = r.words(snap.pos);
+            r.load(snap.pos, &snap.data[at..at + n]);
+            at += n;
+        }
+        self.kv_high = snap.pos;
+        self.ring_base = snap.pos;
+    }
+
+    pub fn reach(&self, common: usize) -> usize {
+        if !self.lost(common) {
+            return common;
+        }
+        self.snaps
+            .iter()
+            .map(|s| s.pos)
+            .filter(|&p| p <= common)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn resume_point(&mut self, common: usize) -> usize {
+        self.snaps.retain(|s| s.pos <= common);
+        if !self.lost(common) {
+            return common;
+        }
+        let Some(snap) = self.snaps.iter().max_by_key(|s| s.pos).cloned() else {
+            return 0;
+        };
+        self.rewind(&snap);
+        snap.pos
+    }
+
+    fn streams(&self) -> usize {
+        2 * self.cfg.kv_heads * self.layers.iter().filter(|l| !l.rope).count()
+    }
+
+    fn wide(&self, p0: usize, rows: usize, lo: usize) -> Vec<(&Buffer, usize, usize)> {
+        let (heads, dim) = (self.cfg.kv_heads, self.cfg.head_dim);
+        let mut runs = vec![];
+        let mut stream = 0;
+        for (li, l) in self.layers.iter().enumerate().filter(|(_, l)| !l.rope) {
+            for buf in [&self.kc[li], &self.vc[li]] {
+                for h in 0..heads {
+                    runs.push((
+                        buf,
+                        (h * l.kv_cap + lo) * dim,
+                        (stream * rows + lo - p0) * dim,
+                    ));
+                    stream += 1;
+                }
+            }
+        }
+        runs
+    }
+
+    pub fn park(&mut self, kept: &mut Kept, same: usize, end: usize) {
+        if self.snaps.is_empty() {
+            self.snapshot(end, false);
+        }
+        kept.snaps.retain(|s| s.pos <= same);
+        for s in self.snaps.drain(..) {
+            if !kept.snaps.iter().any(|k| k.pos == s.pos) {
+                kept.snaps.push(s);
+            }
+        }
+        let top = |base: bool| {
+            kept.snaps
+                .iter()
+                .filter(|s| s.base == base)
+                .map(|s| s.pos)
+                .max()
+        };
+        let (anchor, last) = (top(true), top(false));
+        kept.snaps
+            .retain(|s| Some(s.pos) == if s.base { anchor } else { last });
+        let len = kept.len();
+        let dim = self.cfg.head_dim;
+        kept.blocks.truncate(same.min(len) / KEPT_ROWS);
+        let mut p = kept.blocks.len() * KEPT_ROWS;
+        while p < len {
+            let rows = (len - p).min(KEPT_ROWS);
+            let runs = self.wide(p, rows, p);
+            let mut block = vec![0u16; runs.len() * rows * dim];
+            for (buf, from, to) in runs {
+                block[to..to + rows * dim]
+                    .copy_from_slice(&buf.as_slice::<u16>()[from..from + rows * dim]);
+            }
+            kept.blocks.push(Rc::new(block));
+            p += rows;
+        }
+    }
+
+    pub fn bring(&mut self, kept: &Kept, from: usize, at: usize) {
+        let dim = self.cfg.head_dim;
+        let mut p = 0;
+        for block in &kept.blocks {
+            let rows = block.len() / (self.streams() * dim);
+            let (lo, hi) = (from.max(p), at.min(p + rows));
+            if lo < hi {
+                for (buf, to, from) in self.wide(p, rows, lo) {
+                    buf.as_mut_slice::<u16>()[to..to + (hi - lo) * dim]
+                        .copy_from_slice(&block[from..from + (hi - lo) * dim]);
+                }
+            }
+            p += rows;
+        }
+        self.snaps.clear();
+        if let Some(snap) = kept.snaps.iter().find(|s| s.pos == at).cloned() {
+            self.rewind(&snap);
+            self.snaps.push(snap);
         }
     }
 
@@ -1200,7 +1467,7 @@ impl Engine {
             };
             let am_base = lo_min / ATT_KEYS * ATT_KEYS;
             let nsplit = if am.is_some() {
-                (pos0 + b - am_base).div_ceil(ATT_COLS)
+                1
             } else {
                 span.div_ceil(chunk).max(1)
             };
@@ -1217,51 +1484,37 @@ impl Engine {
                 gate_off: gate_off as u32,
                 kv_end: 0,
             };
-            if let Some((pse, po)) = am {
+            if let Some(pf) = am {
                 let rows = b * cfg.heads / cfg.kv_heads;
                 let rows_pad = rows.next_multiple_of(ATT_ROWS);
-                for split in 0..nsplit {
-                    let sbase = am_base + split * ATT_COLS;
-                    let ma = AmArgs {
-                        rows: rows as u32,
-                        rows_pad: rows_pad as u32,
-                        cols: ATT_COLS as u32,
-                        ncols: (pos0 + b - sbase).min(ATT_COLS).next_multiple_of(ATT_KEYS) as u32,
-                        sbase: sbase as u32,
-                        cap: l.kv_cap as u32,
-                        pos0: pos0 as u32,
-                        window: window as u32,
-                        heads: cfg.heads as u32,
-                        kv_heads: cfg.kv_heads as u32,
-                        nsplit: nsplit as u32,
-                        split: split as u32,
-                        scale: aa.scale,
-                        skip: self.opt >> 2 & 1,
-                    };
-                    rec.op("attn scores+softmax", |e| {
-                        e.set_pipeline(pse);
-                        e.set_buffer(0, &self.qh, 0);
-                        e.set_buffer(1, &self.kc[li], 0);
-                        e.set_buffer(2, &self.ae, 0);
-                        e.set_buffer(3, &self.part, 0);
-                        e.set_bytes(4, &ma);
-                        e.dispatch(
-                            size3(1, rows_pad / ATT_ROWS, cfg.kv_heads),
-                            size3(128, 1, 1),
-                        );
-                    });
-                    rec.op("attn values", |e| {
-                        e.set_pipeline(po);
-                        e.set_buffer(0, &self.ae, 0);
-                        e.set_buffer(1, &self.vc[li], 0);
-                        e.set_buffer(2, &self.part, 0);
-                        e.set_bytes(3, &ma);
-                        e.dispatch(
-                            size3(1, rows_pad / ATT_ROWS, cfg.kv_heads),
-                            size3(128, 1, 1),
-                        );
-                    });
-                }
+                let ma = AmArgs {
+                    rows: rows as u32,
+                    rows_pad: rows_pad as u32,
+                    cols: ATT_COLS as u32,
+                    ncols: (pos0 + b - am_base).next_multiple_of(ATT_KEYS) as u32,
+                    sbase: am_base as u32,
+                    cap: l.kv_cap as u32,
+                    pos0: pos0 as u32,
+                    window: window as u32,
+                    heads: cfg.heads as u32,
+                    kv_heads: cfg.kv_heads as u32,
+                    nsplit: 1,
+                    split: 0,
+                    scale: aa.scale,
+                    skip: 1,
+                };
+                rec.op("attn fused", |e| {
+                    e.set_pipeline(pf);
+                    e.set_buffer(0, &self.qh, 0);
+                    e.set_buffer(1, &self.kc[li], 0);
+                    e.set_buffer(2, &self.vc[li], 0);
+                    e.set_buffer(3, &self.part, 0);
+                    e.set_bytes(4, &ma);
+                    e.dispatch(
+                        size3(1, rows_pad / ATT_ROWS, cfg.kv_heads),
+                        size3(128, 1, 1),
+                    );
+                });
             }
             rec.op(
                 if am.is_some() {
